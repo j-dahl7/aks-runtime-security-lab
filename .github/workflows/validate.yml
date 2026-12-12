@@ -42,3 +42,13 @@ jobs:
       - name: Check README copy-paste blocks
         shell: pwsh
         run: ./tests/Test-ReadmeCommandBlocks.ps1
+
+      - name: Check KQL bindings and mapped columns offline
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'kusto.zip'
+          $directory = Join-Path $env:RUNNER_TEMP 'kusto-12.4.1'
+          Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.azure.kusto.language/12.4.1/microsoft.azure.kusto.language.12.4.1.nupkg' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '154C176AC9C1C4AE9CF0BC53B74354C9D35798FF587F81FE6E0005028A0A1961') { throw 'Kusto package checksum mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $directory
+          ./tests/Test-QuerySchema.ps1 -KustoAssembly (Join-Path $directory 'lib/net6.0/Kusto.Language.dll')

@@ -77,6 +77,10 @@ function Reset-MockState {
     $global:AksMockLegacyGatedRuleExists = $false
     $global:AksMockInventoryReads = 0
     $global:AksMockCleanupFault = ''
+    $global:AksMockAccessFault = ''
+    $global:AksMockRules = @{}
+    $global:AksMockRuleDrift = $false
+    $global:AksMockRuleReads = 0
     $global:AksMockResourceGroupExists = $false
     $global:AksMockOwnerToken = $null
     $global:AksMockValuesFilePath = $null
@@ -222,7 +226,7 @@ function global:az {
         if ($restMethod -eq 'GET' -and $url -match '/alertRules\?') {
             if ($global:AksMockRulePageTwo) {
                 if ($url.EndsWith('&page=2')) {
-                    return '{"value":[{"name":"foreign","properties":{"displayName":"LAB - Binary Drift in Production Namespace"}}]}'
+                    return '{"value":[{"name":"foreign","properties":{"displayName":"LAB - Binary Drift Across Namespaces"}}]}'
                 }
                 return (@{value=@();nextLink="$url&page=2"} | ConvertTo-Json -Compress)
             }
@@ -250,6 +254,14 @@ function global:az {
             $global:AksMockLegacyGatedRuleExists = $false
             return
         }
+        if ($restMethod -eq 'GET' -and $global:AksMockRules.ContainsKey($url)) {
+            $global:AksMockRuleReads++
+            $stored = $global:AksMockRules[$url]
+            if ($global:AksMockRuleDrift -and $global:AksMockRuleReads -eq 4) {
+                $stored.properties.enabled = -not $stored.properties.enabled
+            }
+            return ($stored | ConvertTo-Json -Depth 20 -Compress)
+        }
         if ($restMethod -eq 'GET' -and $url -match '/workbooks/' -and $global:AksMockForeignWorkbook) {
             return '{"name":"foreign","properties":{"displayName":"Foreign"},"tags":{"nlzt-owner":"foreign"}}'
         }
@@ -260,6 +272,11 @@ function global:az {
         if ($restMethod -eq 'PUT' -and $url -match '/alertRules/' -and $global:AksMockRulePutShouldFail) {
             $global:LASTEXITCODE = 42
             return 'simulated rule failure'
+        }
+        if ($restMethod -eq 'PUT' -and $url -match '/alertRules/') {
+            $payload = $arguments[[Array]::IndexOf($arguments,'--body') + 1] | ConvertFrom-Json
+            $payload | Add-Member NoteProperty name ([uri]$url).Segments[-1]
+            $global:AksMockRules[$url] = $payload
         }
         return
     }
@@ -272,8 +289,17 @@ function global:az {
             resourceUid = $(if ($global:AksMockCleanupFault -eq 'uid') { 'replaced' } else { 'immutable-arm-id' })
             nodeResourceGroup = 'MC_test'
             currentKubernetesVersion = $global:AksMockCurrentVersion
-            fqdn = 'owned.eastus.azmk8s.io'
-            apiServerAccessProfile = @{ authorizedIpRanges = @('1.1.1.1/32') }
+            privateFqdn = 'owned.eastus.azmk8s.io'
+            apiServerAccessProfile = @{
+                enablePrivateCluster = $global:AksMockAccessFault -ne 'public'
+                enablePrivateClusterPublicFqdn = $global:AksMockAccessFault -eq 'dns'
+            }
+            disableLocalAccounts = $global:AksMockAccessFault -ne 'local'
+            aadProfile = @{
+                managed = $global:AksMockAccessFault -ne 'unmanaged'
+                enableAzureRbac = $global:AksMockAccessFault -ne 'rbac'
+                tenantId = $(if ($global:AksMockAccessFault -eq 'tenant') { 'foreign' } else { '11111111-1111-1111-1111-111111111111' })
+            }
             location = 'eastus'
             tags = @{}
             securityProfile = @{
@@ -323,19 +349,27 @@ function global:az {
     }
 }
 
+function global:kubelogin {
+    if (($args -join ' ') -cne "convert-kubeconfig -l azurecli --context nlzt-$global:AksMockOwnerToken") {
+        throw 'kubelogin must convert only the requested lab context.'
+    }
+    Add-MockCall -Command 'kubelogin convert-kubeconfig' -Mutation
+    $global:LASTEXITCODE = 0
+}
+
 function global:kubectl {
     $arguments = @($args | ForEach-Object { [string]$_ })
     # The verified context deliberately differs from ProjectName; a subsequent
     # default-context switch must not redirect any post-proof operation.
     $capturingContext = $arguments[0] -eq 'config' -and $arguments[1] -eq 'current-context'
-    if (-not $capturingContext -and ($arguments[0] -ne '--context' -or $arguments[1] -ne 'verified-lab-context')) {
+    if (-not $capturingContext -and ($arguments[0] -ne '--context' -or $arguments[1] -ne "nlzt-$global:AksMockOwnerToken")) {
         throw 'Kubernetes operation followed mutable current context instead of the captured identity context.'
     }
     if ($arguments[0] -eq '--context') { $arguments = $arguments[2..($arguments.Count-1)] }
     Add-MockCall -Command ('kubectl ' + ($arguments -join ' ')) -Mutation:($arguments[0] -eq 'delete')
     $global:LASTEXITCODE = 0
     if ($arguments[0] -eq 'config') {
-        if ($arguments[1] -eq 'current-context') { return 'verified-lab-context' }
+        if ($arguments[1] -eq 'current-context') { return "nlzt-$global:AksMockOwnerToken" }
         if (($arguments -join ' ') -match 'certificate-authority-data') { return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('mock-ca')) }
         if (($arguments -join ' ') -match 'insecure-skip-tls') { return 'false' }
         return 'https://owned.eastus.azmk8s.io:443'
@@ -379,7 +413,7 @@ function global:helm {
         return "apiVersion: v2`nname: microsoft-defender-for-containers`nversion: $chartVersion"
     }
     $contextIndex = [Array]::IndexOf($arguments, '--kube-context')
-    if ($contextIndex -lt 0 -or $arguments[$contextIndex + 1] -ne 'verified-lab-context') {
+    if ($contextIndex -lt 0 -or $arguments[$contextIndex + 1] -ne "nlzt-$global:AksMockOwnerToken") {
         throw 'Helm operation followed mutable current context instead of the captured identity context.'
     }
     Add-MockCall -Command ('helm ' + ($arguments -join ' ')) -Mutation:($arguments[0] -eq 'upgrade')
@@ -454,7 +488,7 @@ try {
     $embedded = [regex]::Matches($deploySource, "(?ms)query\s*=\s*@'\r?\n(.*?)\r?\n'@")
     Assert-Condition ($authored.Count -eq 3 -and $embedded.Count -eq 3) 'Expected three standalone and deployed queries.'
     for ($i=0; $i -lt 3; $i++) {
-        $query = $embedded[$i].Groups[1].Value -replace '(?m)^union isfuzzy=true .*?, \(SecurityAlert \| where ingestion_time\(\) > ago\(5m\)\)\r?$', ('SecurityAlert' + [Environment]::NewLine + '| where ingestion_time() > ago(5m)')
+        $query = $embedded[$i].Groups[1].Value -replace '(?m)^union isfuzzy=true .*?, \(SecurityAlert \| where ingestion_time\(\) > ago\(10m\)\)\r?$', ('SecurityAlert' + [Environment]::NewLine + '| where ingestion_time() > ago(10m)')
         $left = $authored[$i].Value.Trim() -replace '\s+', ' '
         Assert-Condition (($query.Trim() -replace '\s+', ' ') -ceq $left) "Rule $i differs from the authored KQL."
     }
@@ -462,13 +496,13 @@ try {
     Reset-MockState
     $global:AksMockDefaultVersion = '1.31'
     $oldVersionError = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null } catch { $oldVersionError = $_ }
+    try { & $DeployScript -SkipSentinel *> $null } catch { $oldVersionError = $_ }
     Assert-Condition ($oldVersionError.Exception.Message -match 'No supported GA Kubernetes patch' -and $global:AksMockMutationCalls.Count -eq 0) 'AKS below 1.32 bypassed the Azure Linux 3 version floor.'
 
     Reset-MockState
     $env:CONFIRM_SUBSCRIPTION_SCOPE = 'ENABLE-DEFENDER-FOR-CONTAINERS'
     $global:AksMockAddServerExtension = $true
-    & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null
+    & $DeployScript -SkipSentinel *> $null
     $appliedState = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
     Assert-Condition (@($appliedState.pricingApplied.extensions | Where-Object name -eq 'ProviderDefault').Count -eq 1) 'PUT response defaults were not recorded as applied state.'
     Assert-Condition ($global:AksMockLastPricingBody -notmatch '\[null|enablementTime|operationStatus|freeTrialRemainingTime') 'Pricing PUT included null or response-only fields.'
@@ -478,14 +512,14 @@ try {
     Reset-MockState
     $global:AksMockPartialPricingFailure = $true
     $partialError = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null } catch { $partialError = $_ }
+    try { & $DeployScript -SkipSentinel *> $null } catch { $partialError = $_ }
     Assert-Condition ($partialError.Exception.Message -match 'did not report successful application') 'A failed extension status was accepted.'
     Assert-Condition ($global:AksMockPricingProperties.pricingTier -eq 'Free') 'Known partial write was not rolled back to the captured state.'
 
     Reset-MockState
     $global:AksMockPostWriteDrift = $true
     $driftError = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null } catch { $driftError = $_ }
+    try { & $DeployScript -SkipSentinel *> $null } catch { $driftError = $_ }
     Assert-Condition ($driftError.Exception.Message -match 'shared setting changed') 'A post-write concurrent change was not detected.'
     $pricingWrites = @($global:AksMockMutationCalls | Where-Object { $_ -match 'rest --method PUT.*pricings/Containers' })
     Assert-Condition ($pricingWrites.Count -eq 1 -and $global:AksMockPricingProperties.pricingTier -eq 'Standard') 'Rollback overwrote concurrent pricing.'
@@ -494,12 +528,12 @@ try {
     Reset-MockState
     $global:AksMockDriftDuringDeployment = $true
     $driftError = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null } catch { $driftError = $_ }
+    try { & $DeployScript -SkipSentinel *> $null } catch { $driftError = $_ }
     Assert-Condition ($driftError.Exception.Message -match 'changed during infrastructure deployment') 'Pricing was not rechecked immediately before writing.'
     Assert-Condition (@($global:AksMockMutationCalls | Where-Object { $_ -match 'rest --method PUT.*pricings/Containers' }).Count -eq 0) 'A pricing change during deployment was overwritten.'
 
     Reset-MockState
-    & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null
+    & $DeployScript -SkipSentinel *> $null
     $legacyState = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
     $legacyState.PSObject.Properties.Remove('pricingApplied')
     $legacyState.pricingDesired.extensions = @($null) + @($legacyState.pricingDesired.extensions)
@@ -514,7 +548,7 @@ try {
         if ($unknownLevel -eq 'top') { $global:AksMockPricingProperties | Add-Member NoteProperty futureSetting 'unknown' }
         else { $global:AksMockPricingProperties.extensions[0] | Add-Member NoteProperty futureSetting 'unknown' }
         $unknownError = $null
-        try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null } catch { $unknownError = $_ }
+        try { & $DeployScript -SkipSentinel *> $null } catch { $unknownError = $_ }
         Assert-Condition ($null -ne $unknownError -and $global:AksMockMutationCalls.Count -eq 0) "Unknown $unknownLevel pricing data allowed mutations."
     }
 
@@ -522,14 +556,14 @@ try {
         Reset-MockState -PricingConfigured $true
         $global:AksMockPolicyScenario = $policyCase
         $policyError = $null
-        try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null } catch { $policyError = $_ }
+        try { & $DeployScript -SkipSentinel *> $null } catch { $policyError = $_ }
         Assert-Condition ($null -ne $policyError) "Policy case $policyCase did not stop sensor provisioning."
         Assert-Condition (@($global:AksMockMutationCalls | Where-Object { $_ -match '^(az aks update|az tag update|helm upgrade)' }).Count -eq 0) "Policy case $policyCase changed the managed sensor."
     }
 
     Reset-MockState -PricingConfigured $true
     $global:AksMockHelmVersion = 'v4.1.0'
-    & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null
+    & $DeployScript -SkipSentinel *> $null
     $recordedVersion = (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json).kubernetesVersion
     Assert-Condition ($recordedVersion -eq '1.35.4') 'Default GA patch was not recorded.'
     $global:AksMockDefaultVersion = '1.36'
@@ -544,33 +578,35 @@ try {
     Assert-Condition ($versionError.Exception.Message -match 'implicit upgrade or downgrade') 'A live version change allowed Bicep to restore an older version.'
 
     Reset-MockState -PricingConfigured $true
-    $rangeError = $null
-    try { & $DeployScript -SkipSentinel *> $null } catch { $rangeError = $_ }
-    Assert-Condition ($rangeError.Exception.Message -match 'explicit API server authorized') 'First deployment did not require explicit API server ranges.'
-    Assert-Condition ($global:AksMockMutationCalls.Count -eq 0 -and -not (Test-Path -LiteralPath $StatePath)) 'Missing ranges allowed a mutation.'
-    foreach ($badRange in @('0.0.0.0/0', '8.8.8.0/23', '999.1.1.1/32', '10.0.0.1/32', '8.8.8.7/24', '::1/128',
-        '192.0.2.1/32', '198.51.100.0/24', '203.0.113.255/32', '198.18.0.0/24', '198.19.255.255/32', '192.0.0.9/32', '192.88.99.0/24')) {
+    $stage = & $DeployScript -PreparePrivateAccess 6>&1 | Out-String
+    $pending = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+    Assert-Condition ($pending.runtimeProof.pendingPrivateAccess -and $pending.accessMode -eq 'PrivateEntra') 'Private access receipt missing.'
+    Assert-Condition (-not ($global:AksMockMutationCalls -match 'get-credentials|helm|kubelogin|rest --method PUT')) 'Preparation exceeded its scope.'
+    & $DeployScript -SkipSentinel *> $null
+    $resumed = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+    Assert-Condition (-not $resumed.runtimeProof.pendingPrivateAccess -and $resumed.runtimeProof.kubeSystemUid) 'Private resume did not prove Kubernetes identity.'
+    foreach ($badRange in @('0.0.0.0/0','1.1.1.1/32')) {
         $rangeError = $null
-        try { & $DeployScript -ApiServerAuthorizedIpRanges @($badRange) -SkipSentinel *> $null } catch { $rangeError = $_ }
-        Assert-Condition ($null -ne $rangeError -and $global:AksMockMutationCalls.Count -eq 0) "Unsafe range was accepted: $badRange"
+        try { & $DeployScript -ApiServerAuthorizedIpRanges @($badRange) *> $null } catch { $rangeError = $_ }
+        Assert-Condition ($null -ne $rangeError) 'Deprecated public ranges must be rejected.'
     }
 
     Reset-MockState
     $global:AksMockPolicyTemplateExists = $true
-    $preview = & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -WhatIf -SkipSentinel 6>&1 | Out-String
+    $preview = & $DeployScript -WhatIf -SkipSentinel 6>&1 | Out-String
     Assert-Condition ($global:AksMockMutationCalls.Count -eq 0) "WhatIf mutated state: $($global:AksMockMutationCalls -join '; ')"
     Assert-Condition ($preview -match 'Deployment Preview Only' -and $preview -notmatch 'Deployment Complete') 'Preview output was misleading.'
     Assert-Condition (-not (Test-Path -LiteralPath $StatePath)) 'WhatIf wrote a manifest.'
     Assert-Condition $global:AksMockPolicyTemplateExists 'WhatIf removed a stale CRD.'
 
     $destroyRejected = $false
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -Destroy -WhatIf *> $null } catch { $destroyRejected = $_.Exception.Message -match 'requires the exact ownership manifest' }
+    try { & $DeployScript -Destroy -WhatIf *> $null } catch { $destroyRejected = $_.Exception.Message -match 'requires the exact ownership manifest' }
     Assert-Condition $destroyRejected 'Destroy preview without a manifest was not rejected.'
 
     Reset-MockState
     Remove-Item Env:\CONFIRM_SUBSCRIPTION_SCOPE -ErrorAction SilentlyContinue
     $billingError = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null } catch { $billingError = $_ }
+    try { & $DeployScript -SkipSentinel *> $null } catch { $billingError = $_ }
     Assert-Condition ($billingError.Exception.Message -match 'CONFIRM_SUBSCRIPTION_SCOPE=ENABLE-DEFENDER-FOR-CONTAINERS') 'Paid-plan gate did not fail closed.'
     Assert-Condition ($global:AksMockMutationCalls.Count -eq 0) 'Paid-plan gate allowed a mutation.'
     Assert-Condition (-not (Test-Path -LiteralPath $StatePath)) 'Paid-plan gate wrote a manifest.'
@@ -578,23 +614,27 @@ try {
     Reset-MockState -PricingConfigured $true
     $global:AksMockPolicyTemplateExists = $true
     $conflict = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null } catch { $conflict = $_ }
+    try { & $DeployScript -SkipSentinel *> $null } catch { $conflict = $_ }
     Assert-Condition ($conflict.Exception.Message -match 'Cluster-wide resource conflict.*policytemplates') 'CRD conflict was not inventoried.'
     Assert-Condition ($global:AksMockPolicyTemplateExists -and -not ($global:AksMockMutationCalls -match '^(kubectl delete|helm upgrade|az aks update|az tag update)')) 'Foreign CRD allowed a sensor mutation.'
     Reset-MockState -PricingConfigured $true
-    $configuredOutput = & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel 6>&1 | Out-String
+    $configuredOutput = & $DeployScript -SkipSentinel 6>&1 | Out-String
     Assert-Condition ($configuredOutput -match 'Deployment Complete') 'Configured deployment did not complete.'
     Assert-Condition (($global:AksMockMutationCalls -join "`n") -notmatch 'pricings/Containers') 'Configured pricing was rewritten.'
     Assert-Condition (Test-Path -LiteralPath $StatePath) 'Deployment did not retain its ownership manifest.'
     $recordedIdentity = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
     Assert-Condition ($recordedIdentity.runtimeProof.clusterResourceUid -eq 'immutable-arm-id' -and $recordedIdentity.runtimeProof.kubeSystemUid -eq 'immutable-kube-id') 'Deployment did not record both immutable cluster IDs.'
     $beforeRerun = $global:AksMockMutationCalls.Count
-    $rangeError = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.2/32') -SkipSentinel *> $null } catch { $rangeError = $_ }
-    Assert-Condition ($rangeError.Exception.Message -match 'exact recorded' -and $global:AksMockMutationCalls.Count -eq $beforeRerun) 'Owned rerun silently changed network boundaries.'
+    foreach ($fault in @('public','dns','local','unmanaged','rbac','tenant')) {
+        $global:AksMockAccessFault = $fault
+        $failure = $null
+        try { & $DeployScript -SkipSentinel *> $null } catch { $failure = $_ }
+        Assert-Condition ($failure -and $global:AksMockMutationCalls.Count -eq $beforeRerun) "Private access drift was accepted: $fault"
+    }
+    $global:AksMockAccessFault = ''
     & $DeployScript -SkipSentinel *> $null
     $rerunIdentity = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
-    Assert-Condition ($rerunIdentity.apiServerAuthorizedIpRanges[0] -eq '1.1.1.1/32') 'Owned rerun did not reuse recorded ranges.'
+    Assert-Condition ($rerunIdentity.accessMode -eq 'PrivateEntra') 'Owned rerun changed authentication.'
     foreach ($phase in @('Planned','Attempted',$null)) {
         $interrupted = Get-Content $StatePath -Raw | ConvertFrom-Json
         $interrupted.pricingBefore = @{ pricingTier = 'Free' }
@@ -606,7 +646,7 @@ try {
     }
     $rerunIdentity | ConvertTo-Json -Depth 40 | Set-Content $StatePath
     $beforePreviewMutationCount = $global:AksMockMutationCalls.Count
-    $cleanupPreview = & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -Destroy -WhatIf 6>&1 | Out-String
+    $cleanupPreview = & $DeployScript -Destroy -WhatIf 6>&1 | Out-String
     Assert-Condition ($global:AksMockMutationCalls.Count -eq $beforePreviewMutationCount) 'Destroy WhatIf performed a mutation.'
     Assert-Condition ($cleanupPreview -match 'Cleanup preview complete' -and $cleanupPreview -match 'MC_test' -and $cleanupPreview -match 'ContainerInsights') 'Destroy preview did not show both inventories.'
     foreach ($fault in @('uid','incomplete','extra','node-owner','node-item')) {
@@ -619,7 +659,7 @@ try {
 
     Reset-MockState
     $env:CONFIRM_SUBSCRIPTION_SCOPE = 'ENABLE-DEFENDER-FOR-CONTAINERS'
-    & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null
+    & $DeployScript -SkipSentinel *> $null
     $global:AksMockPricingProperties = New-MockPricingProperties -Configured $false
     $global:AksMockCleanupFault = 'pricing-drift'
     $blocked = $false
@@ -628,10 +668,10 @@ try {
 
     Reset-MockState
     $env:CONFIRM_SUBSCRIPTION_SCOPE = 'ENABLE-DEFENDER-FOR-CONTAINERS'
-    & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null
+    & $DeployScript -SkipSentinel *> $null
     $global:AksMockGroupDeleteShouldFail = $true
     $cleanupFailure = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -Destroy *> $null } catch { $cleanupFailure = $_ }
+    try { & $DeployScript -Destroy *> $null } catch { $cleanupFailure = $_ }
     Assert-Condition ($null -ne $cleanupFailure) 'Failed group deletion was not surfaced.'
     Assert-Condition $global:AksMockResourceGroupExists 'Failed deletion unexpectedly removed the group.'
     Assert-Condition ($global:AksMockPricingProperties.pricingTier -eq 'Standard') 'Failed deletion downgraded the still-running cluster shared protection.'
@@ -639,7 +679,7 @@ try {
     $global:AksMockGroupDeleteShouldFail = $false
     $global:AksMockPricingPutShouldFail = $true
     $cleanupFailure = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -Destroy *> $null } catch { $cleanupFailure = $_ }
+    try { & $DeployScript -Destroy *> $null } catch { $cleanupFailure = $_ }
     Assert-Condition ($null -ne $cleanupFailure -and -not $global:AksMockResourceGroupExists) 'Pricing restore failure did not occur after deletion.'
     Assert-Condition (Test-Path -LiteralPath $StatePath) 'Pricing restore failure discarded retry provenance.'
     $global:AksMockGroupExistsShouldFail = $true
@@ -649,7 +689,7 @@ try {
     Assert-Condition ($null -ne $lookupFailure -and $global:AksMockMutationCalls.Count -eq $beforeFailedLookup) 'Lookup failure was treated as absence and allowed pricing mutation.'
     $global:AksMockGroupExistsShouldFail = $false
     $global:AksMockPricingPutShouldFail = $false
-    & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -Destroy *> $null
+    & $DeployScript -Destroy *> $null
     Assert-Condition ($global:AksMockPricingProperties.pricingTier -eq 'Free' -and -not (Test-Path -LiteralPath $StatePath)) 'Retry failed to restore shared pricing and finish cleanup.'
 
     Reset-MockState -PricingConfigured $true
@@ -657,7 +697,7 @@ try {
     $global:AksMockOwnerToken = 'foreign-owner'
     $global:AksMockPolicyTemplateExists = $true
     $foreignGroupError = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null } catch { $foreignGroupError = $_ }
+    try { & $DeployScript -SkipSentinel *> $null } catch { $foreignGroupError = $_ }
     Assert-Condition ($foreignGroupError.Exception.Message -match 'without this lab.s ownership manifest') 'Foreign resource group was not refused.'
     Assert-Condition ($global:AksMockMutationCalls.Count -eq 0) 'Foreign ownership allowed cloud or CRD mutation.'
     Assert-Condition $global:AksMockPolicyTemplateExists 'Foreign cluster CRD was removed.'
@@ -666,7 +706,7 @@ try {
     $env:CONFIRM_SUBSCRIPTION_SCOPE = 'ENABLE-DEFENDER-FOR-CONTAINERS'
     $global:AksMockHelmShouldFail = $true
     $helmError = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null } catch { $helmError = $_ }
+    try { & $DeployScript -SkipSentinel *> $null } catch { $helmError = $_ }
     Assert-Condition ($helmError.Exception.Message -match 'prior Defender profile') 'Forced Helm failure did not surface rollback.'
     Assert-Condition ([string]$global:AksMockPricingProperties.pricingTier -eq 'Free') 'Deployment failure did not restore prior shared pricing.'
     Assert-Condition (-not (Test-Path -LiteralPath $global:AksMockValuesFilePath)) 'Secret values file survived failure.'
@@ -674,20 +714,60 @@ try {
     Reset-MockState -PricingConfigured $true
     $global:AksMockPodsReady = $false
     $readinessError = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null } catch { $readinessError = $_ }
+    try { & $DeployScript -SkipSentinel *> $null } catch { $readinessError = $_ }
     Assert-Condition ($readinessError.Exception.Message -match 'Running/Ready') 'Unready sensor pods did not fail deployment.'
 
     Reset-MockState -PricingConfigured $true
     $global:AksMockRulePageTwo = $true
     $collision = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') *> $null } catch { $collision = $_ }
+    try { & $DeployScript *> $null } catch { $collision = $_ }
     Assert-Condition ($collision.Exception.Message -match 'another rule already uses' -and -not ($global:AksMockMutationCalls -match 'alertRules|workbooks|dataConnectors')) 'Page two name collision allowed Sentinel writes.'
 
     Reset-MockState -PricingConfigured $true
-    $sentinelOutput = & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') 6>&1 | Out-String
+    $sentinelOutput = & $DeployScript 6>&1 | Out-String
     $sentinelMutations = @($global:AksMockMutationCalls | Where-Object { $_ -match 'alertRules/.+--body' })
     Assert-Condition ($sentinelMutations.Count -eq 3) "Expected three rule writes, found $($sentinelMutations.Count)."
     Assert-Condition ($sentinelOutput -match '3 disabled owned analytics rules') 'Default rule state was not reported as disabled.'
+    foreach ($stored in $global:AksMockRules.Values) {
+        $properties = $stored.properties
+        $grouping = $properties.incidentConfiguration.groupingConfiguration
+        Assert-Condition ($properties.queryFrequency -ceq 'PT5M' -and $properties.query -match 'ingestion_time\(\) > ago\(10m\)' -and
+            $properties.query -match 'arg_max\(TimeGenerated, \*\) by ResourceId, SourceEventId') 'Missing overlap or per-event deduplication.'
+        Assert-Condition ($properties.query -notmatch 'where Namespace in' -and $properties.query -notmatch 'where isnotempty\(Namespace\)') 'Namespaces were silently excluded.'
+        Assert-Condition ($properties.eventGroupingSettings.aggregationKind -ceq 'AlertPerResult' -and
+            $properties.incidentConfiguration.createIncident -and $grouping.enabled -and
+            $grouping.matchingMethod -ceq 'Selected' -and $grouping.lookbackDuration -eq 'PT15M' -and
+            $grouping.groupByEntities[0] -ceq 'AzureResource' -and
+            $grouping.groupByCustomDetails[0] -ceq 'SourceEventId' -and
+            $properties.customDetails.SourceEventId -ceq 'SourceEventId') 'Missing incident grouping.'
+        $schema = @('AzureResource.ResourceId=ResourceId')
+        if ($properties.query -match '^AzureDiagnostics') {
+            $schema += @('IP.Address=SourceIP','Account.Name=AccountName','Account.UPNSuffix=AccountSuffix')
+        }
+        $mapped = @(foreach ($mapping in $properties.entityMappings) {
+            foreach ($field in $mapping.fieldMappings) {
+                "$($mapping.entityType).$($field.identifier)=$($field.columnName)"
+            }
+        })
+        Assert-Condition (($mapped -join ',') -ceq ($schema -join ',')) 'Wrong Sentinel entity identifiers or source columns.'
+        $columns = (($properties.query -split '\| project ')[-1] -split ',') | ForEach-Object { $_.Trim() }
+        foreach ($column in @($properties.entityMappings.fieldMappings.columnName) + @('SourceEventId')) {
+            Assert-Condition ($column -cin $columns) 'Mapping references a missing query column.'
+        }
+    }
+    $manualUrl = @($global:AksMockRules.Keys)[0]
+    $global:AksMockRules[$manualUrl].properties.enabled = $true
+    & $DeployScript *> $null
+    Assert-Condition ($global:AksMockRules[$manualUrl].properties.enabled -and
+        @($global:AksMockRules.Values | Where-Object { $_.properties.enabled }).Count -eq 1) 'Rerun changed manually selected rule activation.'
+    & $DeployScript -EnableSentinelRules *> $null
+    Assert-Condition (@($global:AksMockRules.Values | Where-Object { $_.properties.enabled }).Count -eq 3) 'Explicit activation was lost.'
+    $global:AksMockRuleDrift = $true
+    $global:AksMockRuleReads = 0
+    $drift = $null
+    try { & $DeployScript *> $null } catch { $drift = $_ }
+    Assert-Condition ($drift.Exception.Message -match 'changed during confirmation') 'A concurrent activation change was overwritten.'
+    $global:AksMockRuleDrift = $false
     Assert-Condition (($global:AksMockMutationCalls -join "`n") -match 'workbooks/.+--method PUT|--method PUT.+workbooks/') 'Owned workbook was not written.'
 
     $legacyState = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
@@ -698,7 +778,7 @@ try {
     )
     $legacyState | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath $StatePath -Encoding utf8NoBOM
     $beforeMigrationCallCount = $global:AksMockMutationCalls.Count
-    $migrationOutput = & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') 6>&1 | Out-String
+    $migrationOutput = & $DeployScript 6>&1 | Out-String
     $migrationCalls = @($global:AksMockMutationCalls | Select-Object -Skip $beforeMigrationCallCount)
     Assert-Condition (($migrationCalls -join "`n") -match "--method DELETE.+alertRules/$global:AksMockLegacyGatedRuleId") 'Manifest-owned legacy gated rule was not deleted.'
     Assert-Condition ($migrationOutput -match 'Deprecated gated-deployment Sentinel rule: Removed') 'Legacy-rule migration was not reported.'
@@ -708,13 +788,13 @@ try {
     Reset-MockState -PricingConfigured $true
     $global:AksMockRulePutShouldFail = $true
     $ruleError = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') *> $null } catch { $ruleError = $_ }
+    try { & $DeployScript *> $null } catch { $ruleError = $_ }
     Assert-Condition ($ruleError.Exception.Message -match 'Sentinel rule deployment') 'Rule PUT failure was not fatal.'
 
     Reset-MockState -PricingConfigured $true
     $global:AksMockForeignWorkbook = $true
     $collisionError = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') *> $null } catch { $collisionError = $_ }
+    try { & $DeployScript *> $null } catch { $collisionError = $_ }
     Assert-Condition ($collisionError.Exception.Message -match 'Refusing to overwrite workbook|another resource already uses') 'Foreign workbook collision was not rejected.'
     $postCollisionSentinelWrites = @($global:AksMockMutationCalls | Where-Object { $_ -match 'dataConnectors|alertRules|workbooks' -and $_ -match '--method PUT' })
     Assert-Condition ($postCollisionSentinelWrites.Count -eq 0) 'Workbook collision allowed a partial Sentinel write.'
@@ -725,7 +805,7 @@ try {
     $sensorMutation = '^(az aks update|az tag update|kubectl delete|helm upgrade)'
 
     Reset-MockState -PricingConfigured $true
-    $defaultChartOutput = & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel 6>&1 | Out-String
+    $defaultChartOutput = & $DeployScript -SkipSentinel 6>&1 | Out-String
     $helmUpgrades = @($global:AksMockMutationCalls | Where-Object { $_ -like 'helm upgrade *' })
     Assert-Condition ($helmUpgrades.Count -eq 1 -and $helmUpgrades[0] -match " --version $([regex]::Escape($defaultChartVersion)) ") 'First deployment did not install the documented default chart version.'
     $lookupIndex = $global:AksMockExternalCalls.IndexOf("$chartLookup $defaultChartVersion")
@@ -735,7 +815,7 @@ try {
     Assert-Condition ($defaultChartOutput -match "Helm chart $([regex]::Escape($defaultChartVersion)) \(anti-malware collector enabled\)") 'Summary did not report the deployed chart version.'
 
     Reset-MockState -PricingConfigured $true
-    & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel -DefenderHelmChartVersion $olderChartVersion *> $null
+    & $DeployScript -SkipSentinel -DefenderHelmChartVersion $olderChartVersion *> $null
     Assert-Condition ($global:AksMockInstalledChartVersion -eq $olderChartVersion) 'An explicit chart version was not installed.'
     $keptChartOutput = & $DeployScript -SkipSentinel 6>&1 | Out-String
     Assert-Condition ($global:AksMockInstalledChartVersion -eq $olderChartVersion -and $keptChartOutput -match "keeping the installed $([regex]::Escape($olderChartVersion))") 'A rerun without the parameter replaced the installed chart version with the script default.'
@@ -747,12 +827,12 @@ try {
     Reset-MockState
     $env:CONFIRM_SUBSCRIPTION_SCOPE = 'ENABLE-DEFENDER-FOR-CONTAINERS'
     $chartError = $null
-    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel -DefenderHelmChartVersion '0.11.7' *> $null } catch { $chartError = $_ }
+    try { & $DeployScript -SkipSentinel -DefenderHelmChartVersion '0.11.7' *> $null } catch { $chartError = $_ }
     Assert-Condition ($chartError.Exception.Message -match "version '0\.11\.7' could not be read") 'A chart version the registry does not serve was not refused.'
     Assert-Condition ($global:AksMockMutationCalls.Count -eq 0 -and -not (Test-Path -LiteralPath $StatePath)) 'An unpublished chart version allowed a mutation or wrote a manifest.'
 
     Reset-MockState -PricingConfigured $true
-    & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null
+    & $DeployScript -SkipSentinel *> $null
     $beforeRefusedChart = $global:AksMockMutationCalls.Count
     $chartError = $null
     try { & $DeployScript -SkipSentinel -DefenderHelmChartVersion '0.11.6' *> $null } catch { $chartError = $_ }
@@ -767,7 +847,7 @@ try {
     Assert-Condition (@($withdrawnChartCalls | Where-Object { $_ -match $sensorMutation }).Count -eq 0 -and $global:AksMockInstalledChartVersion -eq $defaultChartVersion) 'A withdrawn installed chart version still changed the sensor.'
 
     Reset-MockState -PricingConfigured $true
-    & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null
+    & $DeployScript -SkipSentinel *> $null
     $global:AksMockInstalledChartVersion = 'sensor-unreadable build'
     $beforeUnreadableChart = $global:AksMockMutationCalls.Count
     $chartError = $null
@@ -780,21 +860,21 @@ try {
     foreach ($badChartVersion in @('', 'latest', '0.11', 'v0.11.9', '^0.11.0', '>=0.11.5', '0.11.9+build', '0.11.9 --devel', '--devel')) {
         Reset-MockState -PricingConfigured $true
         $chartError = $null
-        try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel -DefenderHelmChartVersion $badChartVersion *> $null } catch { $chartError = $_ }
+        try { & $DeployScript -SkipSentinel -DefenderHelmChartVersion $badChartVersion *> $null } catch { $chartError = $_ }
         Assert-Condition ($null -ne $chartError -and $global:AksMockExternalCalls.Count -eq 0) "Malformed chart version reached an external command: '$badChartVersion'"
     }
 
     Reset-MockState
-    $chartPreview = & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -WhatIf -SkipSentinel 6>&1 | Out-String
+    $chartPreview = & $DeployScript -WhatIf -SkipSentinel 6>&1 | Out-String
     Assert-Condition ($chartPreview -match "Chart version: $([regex]::Escape($defaultChartVersion)) \(script default\)") 'Preview did not name the default chart version.'
-    $chartPreview = & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -WhatIf -SkipSentinel -DefenderHelmChartVersion '0.11.8' 6>&1 | Out-String
+    $chartPreview = & $DeployScript -WhatIf -SkipSentinel -DefenderHelmChartVersion '0.11.8' 6>&1 | Out-String
     Assert-Condition ($chartPreview -match 'Chart version: 0\.11\.8 \(requested with -DefenderHelmChartVersion\)') 'Preview did not name the requested chart version.'
     Assert-Condition ($global:AksMockMutationCalls.Count -eq 0 -and @($global:AksMockExternalCalls | Where-Object { $_ -like 'helm *' }).Count -eq 0) 'Preview mutated state or contacted the chart registry.'
 
     # Replace only the selected confirmation expression in the temporary
     # script. A declined prerequisite must end this deployment immediately.
     foreach ($case in @(
-        @{ request='$PSCmdlet.ShouldProcess("Subscription", "Enable Defender for Containers")'; failure='Pricing update declined'; later='get-credentials|helm upgrade|rest --method PUT' },
+        @{ request='$PSCmdlet.ShouldProcess("Subscription", "Enable Defender for Containers")'; failure='Pricing update declined'; later='helm upgrade|rest --method PUT' },
         @{ request='$PSCmdlet.ShouldProcess($rule.name, ''Create or update exact owned Sentinel analytics rule'')'; failure='Sentinel rule update declined'; later='rest --method PUT .*?/(alertRules|workbooks)/' }
     )) {
         Reset-MockState -PricingConfigured:($case.failure -match 'Sentinel')
@@ -803,7 +883,7 @@ try {
         $declinedScript = Join-Path $Root 'scripts/Declined.ps1'
         Set-Content -LiteralPath $declinedScript -Value $deploySource.Replace($case.request, '$false')
         $reason = $null
-        try { & $declinedScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') *> $null }
+        try { & $declinedScript *> $null }
         catch { $reason = $_.Exception.Message }
         Assert-Condition ($reason -match $case.failure -and (Test-Path -LiteralPath $StatePath)) 'A declined action did not preserve an incomplete result.'
         Assert-Condition (-not ($global:AksMockMutationCalls -match $case.later)) 'A declined action allowed subsequent changes.'
@@ -816,7 +896,7 @@ finally {
     Remove-Item -LiteralPath $StatePath -Force -ErrorAction SilentlyContinue
     if ($null -eq $OriginalSubscriptionConfirmation) { Remove-Item Env:\CONFIRM_SUBSCRIPTION_SCOPE -ErrorAction SilentlyContinue }
     else { $env:CONFIRM_SUBSCRIPTION_SCOPE = $OriginalSubscriptionConfirmation }
-    foreach ($name in @('az', 'kubectl', 'helm', 'Start-Sleep')) { Remove-Item "Function:\global:$name" -ErrorAction SilentlyContinue }
+    foreach ($name in @('az', 'kubectl', 'kubelogin', 'helm', 'Start-Sleep')) { Remove-Item "Function:\global:$name" -ErrorAction SilentlyContinue }
     foreach ($name in @(Get-Variable -Scope Global -Name 'AksMock*' -ErrorAction SilentlyContinue).Name) {
         Remove-Variable -Scope Global -Name $name -ErrorAction SilentlyContinue
     }

@@ -1,15 +1,19 @@
 // AKS Runtime Security Lab - Sentinel Analytics Rules
-// Deploy via Deploy-Lab.ps1 or import manually into Sentinel
+// Run every 5 minutes over 1 hour. The ingestion windows overlap by 5 minutes.
+// Keep distinct rows without stable IDs. Group repeated alerts by SourceEventId.
+// Deploy via Deploy-Lab.ps1 for the tested incident and entity settings.
 
 // ============================================================
-// Rule 1: Binary Drift in Production Namespace
+// Rule 1: Binary Drift Across Namespaces
 // Severity: High | Frequency: 5m | Period: 1h
 // MITRE: T1105, T1059
 // ============================================================
 SecurityAlert
-| where ingestion_time() > ago(5m)
+| where ingestion_time() > ago(10m)
 | where AlertType has_any ("DriftDetection", "BinaryDrift")
     or AlertName has "drift"
+| extend SourceEventId = iff(isnotempty(SystemAlertId), SystemAlertId, tostring(new_guid()))
+| summarize arg_max(TimeGenerated, *) by ResourceId, SourceEventId
 | extend ParsedEntities = parse_json(Entities)
 | extend ExtProps = parse_json(ExtendedProperties)
 | mv-expand Entity = ParsedEntities
@@ -19,9 +23,8 @@ SecurityAlert
 | extend Namespace = tostring(Entity.Pod.Namespace.Name)
 | extend ClusterName = CompromisedEntity
 | extend DriftedBinary = tostring(ExtProps["Suspicious Process"])
-| where Namespace in ("default", "production", "kube-system", "runtime-security-tests")
 | where isnotempty(ContainerName)
-| project TimeGenerated, AlertSeverity, ClusterName,
+| project TimeGenerated, ResourceId, SourceEventId, AlertSeverity, ClusterName,
     Namespace, PodName, ContainerName, DriftedBinary
 
 // ============================================================
@@ -30,9 +33,11 @@ SecurityAlert
 // MITRE: T1105, T1204
 // ============================================================
 SecurityAlert
-| where ingestion_time() > ago(5m)
+| where ingestion_time() > ago(10m)
 | where AlertType has "MalwareDetected"
     or AlertName has_any ("malware", "Malicious file")
+| extend SourceEventId = iff(isnotempty(SystemAlertId), SystemAlertId, tostring(new_guid()))
+| summarize arg_max(TimeGenerated, *) by ResourceId, SourceEventId
 | extend ParsedEntities = parse_json(Entities)
 | extend ExtProps = parse_json(ExtendedProperties)
 | mv-expand Entity = ParsedEntities
@@ -45,7 +50,7 @@ SecurityAlert
 | extend FilePath = tostring(ExtProps["Suspicious Process"])
 | extend ActionTaken = tostring(ExtProps["Action Taken"])
 | where isnotempty(ContainerName)
-| project TimeGenerated, AlertSeverity, MalwareName,
+| project TimeGenerated, ResourceId, SourceEventId, AlertSeverity, MalwareName,
     FilePath, ActionTaken, ClusterName, Namespace,
     PodName, ContainerName
 
@@ -56,7 +61,7 @@ SecurityAlert
 // ============================================================
 AzureDiagnostics
 | where Category == "kube-audit"
-| where ingestion_time() > ago(5m)
+| where ingestion_time() > ago(10m)
 | extend RequestObject = parse_json(log_s)
 | extend Verb = tostring(RequestObject.verb)
 | extend RequestURI = tostring(RequestObject.requestURI)
@@ -67,5 +72,9 @@ AzureDiagnostics
 | where RequestURI has "/exec"
 | extend PodName = extract(@"/pods/([^/]+)/exec", 1, RequestURI)
 | extend Namespace = extract(@"namespaces/([^/]+)/", 1, RequestURI)
-| project TimeGenerated, Username, SourceIP,
+| extend ResourceId = tostring(_ResourceId), AuditId = tostring(RequestObject.auditID)
+| extend SourceEventId = iff(isnotempty(AuditId), AuditId, tostring(new_guid()))
+| summarize arg_max(TimeGenerated, *) by ResourceId, SourceEventId
+| extend AccountName = extract(@"^([^@]+)@[^@]+$", 1, Username), AccountSuffix = extract(@"^[^@]+@([^@]+)$", 1, Username)
+| project TimeGenerated, ResourceId, SourceEventId, Username, AccountName, AccountSuffix, SourceIP,
     PodName, Namespace, UserAgent, RequestURI
