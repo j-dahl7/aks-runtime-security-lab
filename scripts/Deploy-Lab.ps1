@@ -135,7 +135,8 @@ function Invoke-AzJson {
         [Parameter(Mandatory)]
         [string[]]$Arguments,
 
-        [switch]$NotFoundIsNull
+        [switch]$NotFoundIsNull,
+        [switch]$RequireArray
     )
 
     $command = Get-Command az -ErrorAction Stop
@@ -209,6 +210,12 @@ function Invoke-AzJson {
         $errorCode = if ($providerCode) { " ($providerCode)" } else { '' }
         throw "Azure CLI command failed with exit code $exitCode$errorCode."
     }
+    if ($RequireArray) {
+        if (-not $text) { throw 'Resource inventory is missing.' }
+        $rows = ConvertFrom-Json -InputObject $text -NoEnumerate
+        if ($rows -isnot [array]) { throw 'Expected a resource inventory array.' }
+        return ,$rows
+    }
     if (-not $text) { return $null }
     return $text | ConvertFrom-Json
 }
@@ -220,6 +227,56 @@ function Get-LabResourceGroup {
     $group = Invoke-AzJson -Arguments @('group', 'show', '--name', $ResourceGroup, '--subscription', $subscriptionId, '--output', 'json')
     if (-not $group -or $group.id -ne $resourceGroupId) { throw 'Resource-group lookup did not return the expected resource ID.' }
     return $group
+}
+
+function Get-CheckedCleanupInventory {
+    $group = Get-LabResourceGroup
+    if (-not $group -or $group.tags.$OwnershipTagName -cne $state.ownerToken -or
+        $group.tags.purpose -cne 'aks-runtime-security-demo' -or $group.tags.project -cne $ProjectName) {
+        throw 'Group ownership changed. Preserve the manifest and reconcile manually.'
+    }
+    $cluster = Invoke-AzJson -Arguments @('aks', 'show', '--resource-group', $ResourceGroup,
+        '--name', $ProjectName, '--subscription', $subscriptionId, '--output', 'json')
+    Assert-LiveCluster -State $state -Cluster $cluster
+    if ($cluster.nodeResourceGroup -ine $state.runtimeProof.nodeResourceGroup) {
+        throw 'Managed node group relationship changed. Manual review required.'
+    }
+    $nodeGroupId = "/subscriptions/$subscriptionId/resourceGroups/$($state.runtimeProof.nodeResourceGroup)"
+    $managed = Invoke-AzJson -Arguments @('group','show','--name',$state.runtimeProof.nodeResourceGroup,
+        '--subscription',$subscriptionId,'--output','json')
+    if ($managed.id -ine $nodeGroupId -or $managed.managedBy -ine $cluster.id) {
+        throw 'Managed node group ownership is unverified. Manual review required.'
+    }
+    $required = @($cluster.id, $workspaceId,
+        "$resourceGroupId/providers/Microsoft.OperationsManagement/solutions/ContainerInsights($WorkspaceName)")
+    $workbookId = Get-StableGuid "$($state.ownerToken)|$workspaceId|workbook"
+    $allowed = $required + @("$resourceGroupId/providers/Microsoft.Insights/workbooks/$workbookId")
+    $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $resources = Invoke-AzJson -RequireArray -Arguments @('resource', 'list', '--resource-group', $ResourceGroup,
+        '--subscription', $subscriptionId, '--output', 'json')
+    foreach ($item in $resources) {
+        if ($item.id -isnot [string] -or $item.id -notin $allowed -or
+            $item.tags.$OwnershipTagName -isnot [string] -or $item.tags.$OwnershipTagName -cne $state.ownerToken -or
+            -not $ids.Add($item.id)) {
+            throw 'Unexpected, duplicate or unowned resource in the group inventory. Manual review required.'
+        }
+    }
+    foreach ($id in $required) {
+        if (-not $ids.Contains($id)) { throw 'Incomplete resource inventory. Manual review required.' }
+    }
+    # AKS owns removal of this group. Refuse any resource that cannot be
+    # attributed to the recorded cluster, including untagged additions.
+    $nodes = Invoke-AzJson -RequireArray -Arguments @('resource','list','--resource-group',
+        $state.runtimeProof.nodeResourceGroup,'--subscription',$subscriptionId,'--output','json')
+    if ($nodes.Count -eq 0) { throw 'Empty managed node group inventory. Manual review required.' }
+    foreach ($item in $nodes) {
+        if ($item.id -isnot [string] -or -not $item.id.StartsWith("$nodeGroupId/providers/", [StringComparison]::OrdinalIgnoreCase) -or
+            $item.tags.'aks-managed-cluster-name' -ine $ProjectName -or
+            $item.tags.'aks-managed-cluster-rg' -ine $ResourceGroup -or -not $ids.Add($item.id)) {
+            throw 'Unverified managed node group inventory. Manual review required.'
+        }
+    }
+    return ($ids | Sort-Object) -join "`n"
 }
 
 function Read-LabState {
@@ -854,8 +911,23 @@ if ($Destroy) {
         }
     }
 
-    Write-Host "[!] Destroying exact manifest-owned lab resources..." -ForegroundColor Yellow
-    if ($existingResourceGroup -and $PSCmdlet.ShouldProcess($resourceGroupId, 'Delete exact manifest-owned resource group')) {
+    if ($state.tenantId -ne $account.tenantId -or -not $state.runtimeProof.clusterResourceUid -or
+        $state.runtimeProof.nodeResourceGroup -isnot [string] -or
+        $state.runtimeProof.nodeResourceGroup -notmatch '^[a-z0-9_][a-z0-9_.()-]{0,89}$' -or
+        $state.runtimeProof.nodeResourceGroup -eq $ResourceGroup) {
+        throw 'Missing cluster or managed node group receipt. Review the original deployment manually.'
+    }
+    if ($existingResourceGroup) {
+        $checkedInventory = Get-CheckedCleanupInventory
+        Write-Host "Verified lab and AKS-managed resources:`n$checkedInventory"
+    }
+    if ($existingResourceGroup -and -not $WhatIfPreference) {
+        if (-not $PSCmdlet.ShouldProcess($resourceGroupId, 'Delete exact manifest-owned resource group')) {
+            throw 'Deletion declined. No cleanup changes were made.'
+        }
+        if ((Get-CheckedCleanupInventory) -cne $checkedInventory) {
+            throw 'Resource inventory changed after review. No cleanup changes were made.'
+        }
         az group delete --name $ResourceGroup --subscription $subscriptionId --yes
         Assert-LastExitCode -Action "Resource-group deletion for $ResourceGroup"
     }
@@ -866,10 +938,18 @@ if ($Destroy) {
         }
         # Keep protection in place until deletion is verified. A retained manifest
         # makes a failed restore (or a prior successful restore) safely resumable.
-        if ([bool]$state.pricingChanged -and -not $pricingAlreadyRestored) {
+        $nodeExists = Invoke-AzJson -Arguments @('group','exists','--name',$state.runtimeProof.nodeResourceGroup,
+            '--subscription',$subscriptionId,'--output','json')
+        if ($nodeExists -isnot [bool] -or $nodeExists) { throw 'Managed node group absence is unverified. Pricing and manifest retained.' }
+        if ([bool]$state.pricingChanged) {
             $pricingLatest = Invoke-AzJson -Arguments @('rest', '--method', 'GET', '--url', $pricingUrl, '--only-show-errors', '--output', 'json')
-            if ((Get-PricingFingerprint $pricingLatest.properties) -ne (Get-PricingFingerprint $state.pricingApplied)) { throw 'Shared pricing changed during deletion; manifest retained and pricing not overwritten.' }
-            if (-not $PSCmdlet.ShouldProcess('Defender for Containers pricing', 'Restore captured pre-lab shared setting after verified deletion')) { return }
+            $expectedPricing = if ($pricingAlreadyRestored) { $state.pricingBefore } else { $state.pricingApplied }
+            if ((Get-PricingFingerprint $pricingLatest.properties) -ne (Get-PricingFingerprint $expectedPricing)) { throw 'Shared pricing changed during deletion; manifest retained and pricing not overwritten.' }
+        }
+        if ([bool]$state.pricingChanged -and -not $pricingAlreadyRestored) {
+            if (-not $PSCmdlet.ShouldProcess('Defender for Containers pricing', 'Restore captured pre-lab shared setting after verified deletion')) { throw 'Pricing restoration declined. Manifest retained.' }
+            $pricingLatest = Invoke-AzJson -Arguments @('rest', '--method', 'GET', '--url', $pricingUrl, '--only-show-errors', '--output', 'json')
+            if ((Get-PricingFingerprint $pricingLatest.properties) -ne (Get-PricingFingerprint $state.pricingApplied)) { throw 'Shared pricing changed before restoration. Manifest retained.' }
             $null = Set-PricingProperties -Url $pricingUrl -Properties $state.pricingBefore -Action 'Defender for Containers pricing restore'
             $restored = Invoke-AzJson -Arguments @('rest', '--method', 'GET', '--url', $pricingUrl, '--only-show-errors', '--output', 'json')
             if ((Get-PricingFingerprint $restored.properties) -ne (Get-PricingFingerprint $state.pricingBefore)) { throw 'Shared pricing restore was not verified; manifest retained.' }
@@ -882,7 +962,8 @@ if ($Destroy) {
         if ($PSCmdlet.ShouldProcess($StatePath, 'Remove ownership manifest after verified cleanup')) {
             Remove-Item -LiteralPath $StatePath -Force
         }
-        Write-Host '[+] Shared pricing restored and exact owned resource group removed.' -ForegroundColor Green
+        else { throw 'Receipt removal declined. Manifest retained.' }
+        Write-Host '[+] Both groups are absent. Pricing review complete and receipt removed.' -ForegroundColor Green
     }
     else {
         Write-Host '[+] Cleanup preview complete; no changes were made.' -ForegroundColor Cyan
@@ -900,7 +981,8 @@ Assert-ApiServerRanges -Ranges $ApiServerAuthorizedIpRanges
 $liveCluster = $null
 if ($existingResourceGroup) {
     $liveCluster = Invoke-AzJson -Arguments @('aks', 'show', '--resource-group', $ResourceGroup, '--name', $ProjectName, '--subscription', $subscriptionId, '--output', 'json')
-    if ($state.runtimeProof) { Assert-LiveCluster -State $state -Cluster $liveCluster }
+    if (-not $state.runtimeProof) { throw 'Existing cluster has no immutable identity receipt. Reconcile manually.' }
+    Assert-LiveCluster -State $state -Cluster $liveCluster
 }
 $helmRollbackArgument = '--atomic'
 $sensorChartVersion = $null
@@ -1028,6 +1110,12 @@ Write-Host "`n[2/7] Deploying infrastructure (Bicep)..." -ForegroundColor Yellow
 $bicepPath = Join-Path $LabRoot 'bicep/main.bicep'
 
 if ($PSCmdlet.ShouldProcess("Subscription", "Deploy Bicep template")) {
+    # Confirm the group still matches the reviewed state after the prompt.
+    $latestGroup = Get-LabResourceGroup
+    if ([bool]$latestGroup -ne [bool]$existingResourceGroup -or
+        ($latestGroup -and $latestGroup.tags.$OwnershipTagName -cne $ownerToken)) {
+        throw 'Resource group changed during confirmation. Deployment stopped.'
+    }
     $deployment = az deployment sub create `
         --name "aks-$ProjectName-$Location" `
         --subscription $subscriptionId `
@@ -1040,7 +1128,7 @@ if ($PSCmdlet.ShouldProcess("Subscription", "Deploy Bicep template")) {
     $clusterName = $deployment.clusterName.value
     $deployedWorkspaceId = $deployment.workspaceId.value
     $deployedResourceGroupId = $deployment.resourceGroupId.value
-    if (-not $clusterName -or $deployedWorkspaceId -ne $workspaceId -or $deployedResourceGroupId -ne $resourceGroupId) {
+    if ($clusterName -cne $ProjectName -or $deployedWorkspaceId -ne $workspaceId -or $deployedResourceGroupId -ne $resourceGroupId) {
         throw 'The infrastructure deployment did not return the expected cluster and workspace outputs.'
     }
 
@@ -1051,9 +1139,14 @@ if ($PSCmdlet.ShouldProcess("Subscription", "Deploy Bicep template")) {
     $liveCluster = Invoke-AzJson -Arguments @('aks', 'show', '--resource-group', $ResourceGroup, '--name', $ProjectName, '--subscription', $subscriptionId, '--output', 'json')
     Assert-LiveCluster -State $state -Cluster $liveCluster
 
+    if ($liveCluster.nodeResourceGroup -isnot [string] -or
+        $liveCluster.nodeResourceGroup -notmatch '^[a-z0-9_][a-z0-9_.()-]{0,89}$' -or $liveCluster.nodeResourceGroup -eq $ResourceGroup) {
+        throw 'Deployed cluster did not identify a separate managed node group. Reconcile manually.'
+    }
     Write-Host "  AKS Cluster:  $clusterName" -ForegroundColor Green
     Write-Host "  Workspace:    $WorkspaceName" -ForegroundColor Green
 }
+else { throw 'Infrastructure deployment declined. Deployment incomplete. Keep the receipt.' }
 
 # ---------- Enable Defender for Containers ----------
 Write-Host "`n[3/7] Enabling Defender for Containers plan..." -ForegroundColor Yellow
@@ -1089,7 +1182,10 @@ if ($defenderPlanNeedsUpdate -and $PSCmdlet.ShouldProcess("Subscription", "Enabl
 
     Write-Host "  Defender for Containers: Enabled (with AntiMalware)" -ForegroundColor Green
 }
-elseif (-not $defenderPlanNeedsUpdate) {
+elseif ($defenderPlanNeedsUpdate) {
+    throw 'Pricing update declined. Deployment incomplete. Keep the receipt.'
+}
+else {
     Write-Host "  Defender for Containers: Required subscription settings already enabled" -ForegroundColor Green
 }
 
@@ -1111,6 +1207,7 @@ if ($PSCmdlet.ShouldProcess($clusterName, "Get AKS credentials")) {
 
     Write-Host "  Verified kubectl context: $($identity.context)" -ForegroundColor Green
 }
+else { throw 'AKS credential setup declined. Deployment incomplete. Keep the receipt.' }
 
 # ---------- Deploy Defender Sensor via Helm ----------
 Write-Host "`n[5/7] Deploying Defender sensor via Helm (with anti-malware)..." -ForegroundColor Yellow
@@ -1325,6 +1422,7 @@ if ($PSCmdlet.ShouldProcess($clusterName, "Deploy Defender sensor via Helm")) {
         throw 'Defender sensor pods did not reach Running/Ready state before the deployment timeout.'
     }
 }
+else { throw 'Defender sensor installation declined. Deployment incomplete. Keep the receipt.' }
 
 # ---------- Deploy Sentinel Rules ----------
 if (-not $SkipSentinel) {
@@ -1534,6 +1632,7 @@ AzureDiagnostics
         $legacyManifestCanBeRemoved = $true
         Write-Host '  Deprecated gated-deployment Sentinel rule: Removed' -ForegroundColor Green
     }
+    elseif ($legacyGatedRule) { throw 'Legacy rule removal declined. Deployment incomplete.' }
     if ($legacyManifestCanBeRemoved) {
         $state.sentinelRules = @($state.sentinelRules | Where-Object slug -ne 'gated-deployment-block')
         Write-LabState -State $state
@@ -1548,6 +1647,7 @@ AzureDiagnostics
         Write-Host '  Defender for Cloud data connector: Reused without overwrite' -ForegroundColor Green
     }
 
+    else { throw 'Connector creation declined. Deployment incomplete.' }
     foreach ($rule in $rules) {
         $body = @{
             kind       = 'Scheduled'
@@ -1573,6 +1673,7 @@ AzureDiagnostics
             Assert-LastExitCode -Action "Sentinel rule deployment for $($rule.name)"
             Write-Host "  Rule: $($rule.name)" -ForegroundColor Green
         }
+        else { throw 'Sentinel rule update declined. Deployment incomplete.' }
     }
 
     $workbookBody = @{
@@ -1595,6 +1696,7 @@ AzureDiagnostics
         Assert-LastExitCode -Action 'Sentinel workbook deployment'
         Write-Host "  Workbook: $workbookDisplayName" -ForegroundColor Green
     }
+    else { throw 'Workbook update declined. Deployment incomplete.' }
 } else {
     Write-Host "`n[6/7] Skipping Sentinel rules (--SkipSentinel)." -ForegroundColor Gray
     Write-Host "[7/7] Skipping workbook (--SkipSentinel)." -ForegroundColor Gray
@@ -1656,6 +1758,6 @@ Next steps:
 
 Cleanup:
   ./Deploy-Lab.ps1 -ProjectName '$ProjectName' -Destroy -WhatIf
-  ./Deploy-Lab.ps1 -ProjectName '$ProjectName' -Destroy
+  Review both inventories and shared settings before considering cleanup.
 
 "@
