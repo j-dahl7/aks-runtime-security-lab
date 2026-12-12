@@ -185,12 +185,9 @@ if (-not $SkipGated) {
     $result = kubectl --context $context run $gatedPod -n $Namespace --image=$gatedTestImage --restart=Never --labels="nlzt-owner=$ownerToken,nlzt-run=$runId" 2>&1
     $gatedExitCode = $LASTEXITCODE
 
-    if ($gatedExitCode -ne 0 -and $result -match "admission webhook|denied|Forbidden|blocked") {
-        Write-Host "  Admission request was denied by the webhook." -ForegroundColor Green
-        Write-Host "  Confirm the matching rule and violations in Admission Monitoring."
-    } elseif ($gatedExitCode -ne 0) {
-        Write-Host "  kubectl failed without a recognizable gating decision (exit $gatedExitCode)." -ForegroundColor Yellow
-        Write-Host "  Treat this run as inconclusive and inspect the command output and cluster state."
+    if ($gatedExitCode -ne 0) {
+        Write-Host "  Inconclusive (kubectl exit $gatedExitCode). Authorization failures and webhook timeouts can look like denials." -ForegroundColor Yellow
+        Write-Host "  Confirm a denial only with a matching Admission Monitoring decision for $Namespace/$gatedPod, cluster, time, image and rule."
     } else {
         Write-Host "  Admission request was allowed." -ForegroundColor Yellow
         Write-Host "  This can mean Audit mode, no matching rule, missing findings artifacts, or"

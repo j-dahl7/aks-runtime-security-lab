@@ -82,6 +82,7 @@ function Reset-MockState {
     $global:AksMockCurrentVersion = '1.35.4'
     $global:AksMockPolicyScenario = ''
     $global:AksMockHelmVersion = 'v3.19.0'
+    $global:AksMockRulePageTwo = $false
     $global:AksMockPolicyTemplateExists = $false
     $global:AksMockGroupDeleteShouldFail = $false
     $global:AksMockPricingPutShouldFail = $false
@@ -202,6 +203,12 @@ function global:az {
             return $response
         }
         if ($restMethod -eq 'GET' -and $url -match '/alertRules\?') {
+            if ($global:AksMockRulePageTwo) {
+                if ($url.EndsWith('&page=2')) {
+                    return '{"value":[{"name":"foreign","properties":{"displayName":"LAB - Binary Drift in Production Namespace"}}]}'
+                }
+                return (@{value=@();nextLink="$url&page=2"} | ConvertTo-Json -Compress)
+            }
             return '{"value":[]}'
         }
         if (
@@ -449,8 +456,10 @@ try {
     $legacyState.PSObject.Properties.Remove('pricingApplied')
     $legacyState.pricingDesired.extensions = @($null) + @($legacyState.pricingDesired.extensions)
     $legacyState | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath $StatePath
-    & $DeployScript -Destroy *> $null
-    Assert-Condition ($global:AksMockPricingProperties.pricingTier -eq 'Free') 'Legacy normalized exact desired state was not recoverable.'
+    $beforeLegacy = $global:AksMockMutationCalls.Count
+    $blocked = $false
+    try { & $DeployScript -Destroy *> $null } catch { $blocked = $_.Exception.Message -match 'pricing receipt' }
+    Assert-Condition ($blocked -and $global:AksMockMutationCalls.Count -eq $beforeLegacy) 'Legacy state permitted automatic cleanup.'
 
     foreach ($unknownLevel in @('top', 'extension')) {
         Reset-MockState -PricingConfigured $true
@@ -520,6 +529,11 @@ try {
 
     Reset-MockState -PricingConfigured $true
     $global:AksMockPolicyTemplateExists = $true
+    $conflict = $null
+    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null } catch { $conflict = $_ }
+    Assert-Condition ($conflict.Exception.Message -match 'Cluster-wide resource conflict.*policytemplates') 'CRD conflict was not inventoried.'
+    Assert-Condition ($global:AksMockPolicyTemplateExists -and -not ($global:AksMockMutationCalls -match '^(kubectl delete|helm upgrade|az aks update|az tag update)')) 'Foreign CRD allowed a sensor mutation.'
+    Reset-MockState -PricingConfigured $true
     $configuredOutput = & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel 6>&1 | Out-String
     Assert-Condition ($configuredOutput -match 'Deployment Complete') 'Configured deployment did not complete.'
     Assert-Condition (($global:AksMockMutationCalls -join "`n") -notmatch 'pricings/Containers') 'Configured pricing was rewritten.'
@@ -533,10 +547,16 @@ try {
     & $DeployScript -SkipSentinel *> $null
     $rerunIdentity = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
     Assert-Condition ($rerunIdentity.apiServerAuthorizedIpRanges[0] -eq '1.1.1.1/32') 'Owned rerun did not reuse recorded ranges.'
-    Assert-Condition ($configuredOutput -match 'Found 1 stale managed-sensor cluster resource') 'The policytemplates-only leftover was not inventoried.'
-    $crdDeletes = @($global:AksMockMutationCalls | Where-Object { $_ -like 'kubectl delete *' })
-    Assert-Condition ($crdDeletes.Count -eq 1 -and $crdDeletes[0] -match 'crd policytemplates\.defender\.microsoft\.com --ignore-not-found') 'Cleanup did not target exactly the known policytemplates CRD.'
-    Assert-Condition (-not $global:AksMockPolicyTemplateExists) 'The stale policytemplates CRD was not removed before Helm.'
+    foreach ($phase in @('Planned','Attempted',$null)) {
+        $interrupted = Get-Content $StatePath -Raw | ConvertFrom-Json
+        $interrupted.pricingBefore = @{ pricingTier = 'Free' }
+        $interrupted.pricingPhase = $phase
+        $interrupted | ConvertTo-Json -Depth 40 | Set-Content $StatePath
+        $blocked = $false
+        try { & $DeployScript -Destroy *> $null } catch { $blocked = $_.Exception.Message -match 'pricing receipt' }
+        Assert-Condition ($blocked -and -not ($global:AksMockMutationCalls -match 'pricings/Containers|group delete')) 'An interrupted run adopted another operators pricing.'
+    }
+    $rerunIdentity | ConvertTo-Json -Depth 40 | Set-Content $StatePath
     $beforePreviewMutationCount = $global:AksMockMutationCalls.Count
     $cleanupPreview = & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -Destroy -WhatIf 6>&1 | Out-String
     Assert-Condition ($global:AksMockMutationCalls.Count -eq $beforePreviewMutationCount) 'Destroy WhatIf performed a mutation.'
@@ -592,6 +612,12 @@ try {
     $readinessError = $null
     try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null } catch { $readinessError = $_ }
     Assert-Condition ($readinessError.Exception.Message -match 'Running/Ready') 'Unready sensor pods did not fail deployment.'
+
+    Reset-MockState -PricingConfigured $true
+    $global:AksMockRulePageTwo = $true
+    $collision = $null
+    try { & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') *> $null } catch { $collision = $_ }
+    Assert-Condition ($collision.Exception.Message -match 'another rule already uses' -and -not ($global:AksMockMutationCalls -match 'alertRules|workbooks|dataConnectors')) 'Page two name collision allowed Sentinel writes.'
 
     Reset-MockState -PricingConfigured $true
     $sentinelOutput = & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') 6>&1 | Out-String
