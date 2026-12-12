@@ -5,7 +5,6 @@
 param projectName string
 param location string
 param kubernetesVersion string
-param apiServerAuthorizedIpRanges array
 param nodeVmSize string
 param nodeCount int
 param logAnalyticsWorkspaceId string
@@ -25,9 +24,16 @@ resource aks 'Microsoft.ContainerService/managedClusters@2024-09-01' = {
     kubernetesVersion: kubernetesVersion
     dnsPrefix: projectName
     enableRBAC: true
+    disableLocalAccounts: true
+    aadProfile: {
+      managed: true
+      enableAzureRBAC: true
+      tenantID: tenant().tenantId
+    }
     apiServerAccessProfile: {
-      enablePrivateCluster: false
-      authorizedIPRanges: apiServerAuthorizedIpRanges
+      enablePrivateCluster: true
+      enablePrivateClusterPublicFQDN: false
+      privateDNSZone: 'system'
     }
 
     agentPoolProfiles: [
@@ -101,4 +107,3 @@ resource aksDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-previe
 }
 
 output clusterName string = aks.name
-output clusterFqdn string = aks.properties.fqdn

@@ -157,7 +157,7 @@ $fixtures = @(
 '@ }
     @{ Expect = 'holds 2 state-changing runs \(line 2, line 3\), Deploy-Lab\.ps1 both without and with -EnableSentinelRules;'; Markdown = @'
 ```powershell
-./scripts/Deploy-Lab.ps1 -Location "eastus" -ApiServerAuthorizedIpRanges $operatorEgress
+./scripts/Deploy-Lab.ps1 -Location "eastus"
 ./scripts/Deploy-Lab.ps1 -Location "eastus" -EnableSentinelRules
 ```
 '@ }
@@ -170,7 +170,7 @@ pwsh -NoProfile -File ./scripts/Deploy-Lab.ps1 -Location "eastus" -EnableSentine
     @{ Expect = 'sets CONFIRM_SUBSCRIPTION_SCOPE and also runs \(line 3\)'; Markdown = @'
 ```powershell
 $env:CONFIRM_SUBSCRIPTION_SCOPE = 'ENABLE-DEFENDER-FOR-CONTAINERS'
-./scripts/Deploy-Lab.ps1 -Location "eastus" -ApiServerAuthorizedIpRanges $operatorEgress
+./scripts/Deploy-Lab.ps1 -Location "eastus"
 ```
 '@ }
     # A continued line, the -wi alias, and the call operator still read as one
@@ -205,14 +205,14 @@ pwsh -NoProfile -File ./scripts/Deploy-Lab.ps1 -Destroy
 # Not a run: ./scripts/Deploy-Lab.ps1 -Destroy
 $operatorEgress = @('<your-public-egress-ip>/32') # Replace; -EnableSentinelRules runs later
 ./scripts/Deploy-Lab.ps1 -ProjectName "aks-runtime-lab" `
-    -ApiServerAuthorizedIpRanges $operatorEgress -WhatIf
+    -WhatIf
 ./scripts/Deploy-Lab.ps1 -ProjectName "aks-runtime-lab" -Destroy -WhatIf
 ```
 
 Read the preview output, then deploy:
 
 ```powershell
-./scripts/Deploy-Lab.ps1 -ProjectName "aks-runtime-lab" -ApiServerAuthorizedIpRanges $operatorEgress
+./scripts/Deploy-Lab.ps1 -ProjectName "aks-runtime-lab"
 ```
 
 1. Run the tests:

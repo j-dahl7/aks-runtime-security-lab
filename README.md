@@ -76,6 +76,8 @@ schedules.
   creating drift, antimalware, and gated-deployment security policies; Azure
   resource deployment permissions alone do not grant this policy authority
 - [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli) v2.60+
+- [kubelogin](https://learn.microsoft.com/en-us/azure/aks/kubelogin-authentication) on the operator host with an Azure CLI session in the deployment tenant
+- A private network path and DNS resolution for the AKS API before the Helm step. Plan cluster access and decommissioning with the network and identity owners before creating resources.
 - [kubectl](https://kubernetes.io/docs/tasks/tools/) compatible with the
   exact Kubernetes version selected for this deployment
 - [Helm](https://helm.sh/docs/intro/install/) 4 recommended; supported Helm 3 releases remain compatible until their security-support end on February 10, 2027
@@ -104,8 +106,8 @@ Pass the parameter to choose another published version, on a first deployment
 or on a rerun that should move the existing release:
 
 ```powershell
-# First deployment on 0.11.5, the last chart whose archive this lab reviewed
-./scripts/Deploy-Lab.ps1 -Location "eastus" -ProjectName "aks-runtime-lab" -ApiServerAuthorizedIpRanges '<your-public-egress-ip>/32' -DefenderHelmChartVersion 0.11.5
+# After private access is ready, select the first chart explicitly if needed
+./scripts/Deploy-Lab.ps1 -Location "eastus" -ProjectName "aks-runtime-lab" -DefenderHelmChartVersion 0.11.5
 ```
 
 On an owned rerun, the same parameter moves the existing release:
@@ -116,9 +118,10 @@ On an owned rerun, the same parameter moves the existing release:
 ```
 
 Every run without `-SkipSentinel`, a rerun included, writes the lab's three
-Sentinel rules again from the script, with their stored queries. If you enabled
-the rules, add `-EnableSentinelRules` to the rerun, or they return to disabled.
-Add `-SkipSentinel` instead to leave the rules and the workbook as they are.
+Sentinel rules again from the script, replacing query edits. New rules start
+disabled. Each existing rule keeps its enabled state unless you explicitly
+enable all three with `-EnableSentinelRules`. A changed or unreadable state
+stops the update. Use `-SkipSentinel` to leave rules and the workbook alone.
 
 The default is the newest `0.11` chart tag the registry listed on November 13,
 2026. That is not a claim that it stays the newest release or is compatible
@@ -189,13 +192,20 @@ git clone https://github.com/j-dahl7/aks-runtime-security-lab.git
 cd aks-runtime-security-lab
 ```
 
-Preview the deployment:
+### Stage private infrastructure
+
+New deployments use a [private API server](https://learn.microsoft.com/en-us/azure/aks/private-clusters)
+with system-managed private DNS, no public API name, managed Entra sign-in,
+Azure RBAC and [local accounts disabled](https://learn.microsoft.com/en-us/azure/aks/manage-local-accounts-managed-azure-ad).
+Use a new project name for migration. A public cluster cannot be upgraded
+in place by this script. Preserve its original receipt for cleanup.
+
+Preview the first stage.
 
 ```powershell
 # Read-only preview. This reports intended operations and performs no Azure,
 # Kubernetes, Helm, kubeconfig, or local secret-file mutations.
-$operatorEgress = @('<your-public-egress-ip>/32') # Replace; do not use a sample IP.
-./scripts/Deploy-Lab.ps1 -Location "eastus" -ProjectName "aks-runtime-lab" -ApiServerAuthorizedIpRanges $operatorEgress -WhatIf
+./scripts/Deploy-Lab.ps1 -Location "eastus" -ProjectName "aks-runtime-lab" -PreparePrivateAccess -WhatIf
 ```
 
 Verify the active subscription and current shared plan before the real run:
@@ -203,6 +213,41 @@ Verify the active subscription and current shared plan before the real run:
 ```powershell
 az account show --query '{subscription:name,id:id}' -o table
 az security pricing show --name Containers -o json
+```
+
+With approval, provision the private cluster and workspace. **Compute, storage,
+networking and log charges can start here.** The helper records the immutable
+cluster identity and pauses before changing Defender pricing or kubeconfig.
+
+```powershell
+./scripts/Deploy-Lab.ps1 -Location "eastus" -ProjectName "aks-runtime-lab" -PreparePrivateAccess
+```
+
+### Connect the operator
+
+1. Keep the original private receipt in this checkout. Use a dedicated operator
+   host connected to the cluster VNet. For an existing operator VNet, have the
+   network owner configure [peering and a private DNS zone link](https://learn.microsoft.com/en-us/azure/aks/private-cluster-connect#connect-using-virtual-network-peering).
+   Confirm that the recorded private FQDN resolves privately on that host and
+   is reachable over TCP 443. Keep unrelated resources outside both lab groups.
+2. Have the access owner verify the operator's [Cluster User permission](https://learn.microsoft.com/en-us/azure/aks/control-kubeconfig-access)
+   to fetch the user kubeconfig, and separate [Azure RBAC for Kubernetes](https://learn.microsoft.com/en-us/azure/aks/entra-id-authorization)
+   access on this exact cluster. Reading the kube-system namespace and installing
+   the Helm chart require cluster-level permissions. If a lab owner approves
+   Azure Kubernetes Service RBAC Cluster Admin, limit it to this cluster and
+   the installation window. This script grants no roles.
+3. Confirm the Azure CLI session is in the expected tenant and subscription.
+   Use one private, absolute `KUBECONFIG` file or the dedicated host's default.
+   The script fetches user credentials in exec format and
+   [converts only the lab context](https://azure.github.io/kubelogin/cli/convert-kubeconfig.html)
+   to Azure CLI authentication. It checks the private server, certificate
+   authority and kube-system UID before changing shared pricing. If verification
+   fails, keep the receipt and reconcile networking and role propagation.
+
+Preview the remaining deployment on that host.
+
+```powershell
+./scripts/Deploy-Lab.ps1 -Location "eastus" -ProjectName "aks-runtime-lab" -WhatIf
 ```
 
 Set the paid-plan confirmation only when it is required:
@@ -216,8 +261,8 @@ $env:CONFIRM_SUBSCRIPTION_SCOPE = 'ENABLE-DEFENDER-FOR-CONTAINERS'
 Read the preview output, then deploy:
 
 ```powershell
-# Live deployment: AKS + Defender + Helm sensor + disabled Sentinel rules + workbook
-./scripts/Deploy-Lab.ps1 -Location "eastus" -ProjectName "aks-runtime-lab" -ApiServerAuthorizedIpRanges $operatorEgress
+# Resume the owned deployment after private access and billing review
+./scripts/Deploy-Lab.ps1 -Location "eastus" -ProjectName "aks-runtime-lab"
 ```
 
 The confirmation authorizes a live subscription-level change; it is not a
@@ -231,17 +276,9 @@ release history may still contain credentials from previous lab versions;
 review retained release records as part of operator cleanup. Workspace local
 (shared-key) authentication is disabled by the current template.
 
-First deployment requires 1-20 explicit public operator-egress IPv4 CIDRs, each
-/24 through /32; broad, private, documentation, benchmark, protocol-assignment,
-deprecated-relay, malformed, noncanonical, or duplicate ranges are rejected.
-This input validation cannot prove an address is your actual egress.
-Obtain the correct VPN/NAT egress from your network owner; the
-script does not discover it or silently allow every address. Owned reruns reuse
-the exact saved ranges when omitted and refuse changed inputs or live range
-drift. See [Microsoft's authorized IP range guidance](https://learn.microsoft.com/en-us/azure/aks/api-server-authorized-ip-ranges),
-including connectivity propagation and egress requirements. The API endpoint
-remains public behind that IP allowlist, and this lab retains its existing local
-Kubernetes authentication. It is not a private or Entra-only cluster deployment.
+The former public API range parameter has been removed. Offline tests validate
+the configuration and mocked access checks. Confirm actual DNS, permissions
+and sensor readiness independently in the approved lab.
 
 Review the queries, then enable the rules:
 
@@ -256,13 +293,13 @@ Run the test scenarios after the ownership-verified deployment:
 ./scripts/Test-RuntimeSecurity.ps1 -ProjectName "aks-runtime-lab" -Namespace "runtime-security-tests"
 ```
 
-Deployment parameters are `-Location`, `-ProjectName`, `-ApiServerAuthorizedIpRanges`,
+Deployment parameters are `-Location`, `-ProjectName`, `-PreparePrivateAccess`,
 `-KubernetesVersion`, `-DefenderHelmChartVersion`, `-SkipSentinel`, `-EnableSentinelRules`,
 `-Destroy`, and PowerShell's common `-WhatIf` switch. The test helper accepts
 `-ProjectName`, `-Namespace`, `-SkipDrift`, `-SkipMalware`, `-SkipGated`, and `-GatedTestImage`.
 
 The test helper verifies the active tenant/subscription, resource-group owner,
-ARM resource ID and immutable resourceUID, API allowlist, kubeconfig server/CA,
+ARM resource ID and immutable resourceUID, private API and Entra settings, kubeconfig server/CA,
 and recorded kube-system namespace UID before creating anything. A matching
 context alias alone is insufficient. A foreign namespace or foreign pod in the
 test namespace is refused. Every run creates uniquely named, owner-labeled pods;
@@ -273,8 +310,7 @@ The output lists the run selector for review before manual cleanup. Use a
 dedicated lab and avoid concurrent kubeconfig, namespace, or pod administration
 during a run; Kubernetes exec does not expose an atomic UID precondition.
 
-Legacy manifests must be refreshed by an owned deployment with explicit API
-ranges before runtime testing. Existing recorded identity mismatches (including
+Legacy public receipts can only be used for verified cleanup. Identity mismatches (including
 certificate rotation or cluster recreation) fail closed and require independent
 operator verification; deleting the ownership manifest is not a recovery step.
 The local manifest is trusted operator state, not a tamper-proof attestation.
@@ -396,7 +432,7 @@ artifacts, or incomplete prerequisites.
 
 | Rule | Severity | MITRE | Table |
 |---|---|---|---|
-| Binary Drift in Production Namespace | High | T1059 | SecurityAlert |
+| Binary Drift Across Namespaces | High | T1059 | SecurityAlert |
 | Container Malware Detected | High | T1204 | SecurityAlert |
 | Suspicious kubectl exec into Container | Medium | T1609 | AzureDiagnostics |
 
@@ -438,6 +474,8 @@ Deployment creates an owner-only `.aks-runtime-lab-state-<project>.json`
 manifest before the first cloud write. A pre-existing resource group is never
 adopted without that manifest and its per-deployment ownership marker.
 The marker is visible in resource tags. Keep the local receipt private.
+Review and retire temporary operator grants, DNS links, peerings and kubeconfig
+entries with their owners. The script never removes those external dependencies.
 
 `-Destroy -WhatIf` shows the main and managed node group inventories.
 Cleanup requires the recorded cluster UID, managed group name, matching
@@ -472,11 +510,20 @@ establish a fresh Azure deployment or billing outcome.
 
 ## Monitoring and policy boundaries
 
-The three scheduled rules keep a one-hour event lookback but select rows
-ingested in the latest five-minute interval before expansion. This avoids
-re-alerting the same stored row solely because scheduled lookbacks overlap;
-provider status updates or duplicate ingestion routes still require review.
-The drift namespace list includes the default `runtime-security-tests` scope.
+Each scheduled rule runs every five minutes over one hour of event history.
+The ten-minute ingestion window tolerates a delayed run. Within a run, the
+latest row for each resource and source alert or audit ID wins. Records
+without IDs stay separate. Drift covers every namespace. Review the higher
+alert volume before enabling the rules.
+
+The rules map Azure resource IDs and add IP and UPN account mappings for
+Kubernetes audit events. They request one alert per result and group related
+alerts into incidents over 15 minutes using the resource and source event ID.
+Overlapping runs can still create multiple alerts. Verify actual resource IDs,
+alert counts and incident behavior in the destination workspace. See
+[ingestion timing](https://learn.microsoft.com/en-us/azure/sentinel/ingestion-delay),
+[Sentinel entities](https://learn.microsoft.com/en-us/azure/sentinel/entities-reference)
+and [incident grouping](https://learn.microsoft.com/en-us/rest/api/securityinsights/alert-rules/create-or-update?view=rest-securityinsights-2024-03-01).
 Hunts and the workbook retain ProductName so the legacy connector and XDR
 routes can be distinguished; row counts are not unique underlying alerts.
 
