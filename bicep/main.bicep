@@ -3,7 +3,7 @@
 //
 // Supported entry point from the repository root:
 //   ./scripts/Deploy-Lab.ps1 -Location eastus -ApiServerAuthorizedIpRanges '<your-public-egress-ip>/32' -WhatIf
-// Use that ownership-aware orchestrator for deployment; it supplies the secure
+// Use that ownership-aware orchestrator for deployment. It supplies the public
 // ownerToken and records the rollback manifest. Direct Bicep deployment is unsupported.
 //
 // Note: Defender for Containers plan enablement, drift policies, and Sentinel rules
@@ -39,15 +39,15 @@ param apiServerAuthorizedIpRanges array
 param tags object = {}
 
 @secure()
-@description('Per-deployment ownership token used to prevent resource-group adoption')
+@description('Visible deployment marker used with the private receipt. This value is written to tags and is not a credential.')
 param ownerToken string
 
-var labTags = union({
+var labTags = union(tags, {
   project: projectName
   environment: 'lab'
   purpose: 'aks-runtime-security-demo'
   'nlzt-owner': ownerToken
-}, tags)
+})
 
 // ---------- Resource Group ----------
 resource resourceGroup 'Microsoft.Resources/resourceGroups@2023-07-01' = {

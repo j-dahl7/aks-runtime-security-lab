@@ -69,7 +69,9 @@ schedules.
 
 ## Prerequisites
 
-- Azure subscription with **Owner** or **Contributor + User Access Administrator** role
+- An isolated subscription with permissions to deploy the listed resources,
+  inspect effective policy and manage the selected Defender pricing settings.
+  The templates do not assign Azure roles.
 - Tenant **Security Admin** or the higher role specified by Microsoft for
   creating drift, antimalware, and gated-deployment security policies; Azure
   resource deployment permissions alone do not grant this policy authority
@@ -83,6 +85,13 @@ This lab can enable or change the paid Defender for Containers plan and its
 extensions at subscription scope. If the required state is not already active,
 the real deployment requires the exact environment confirmation
 `CONFIRM_SUBSCRIPTION_SCOPE=ENABLE-DEFENDER-FOR-CONTAINERS`.
+
+Review `ContainerSensor`, `ContainerRegistriesVulnerabilityAssessments`,
+`AgentlessDiscoveryForKubernetes` and `ContainerIntegrityContribution` before
+opting in. The cluster enables the full `kube-audit` category for the exec
+rule, including GET events. Review ingestion costs and log access first.
+Declining a required step stops the deployment. Reconcile the receipt and
+any changes already applied before retrying.
 
 The script installs Defender's OCI Helm chart at the version selected by
 `-DefenderHelmChartVersion`. When the parameter is omitted, a first deployment
@@ -427,11 +436,17 @@ Read the preview output, then run the cleanup:
 
 Deployment creates an owner-only `.aks-runtime-lab-state-<project>.json`
 manifest before the first cloud write. A pre-existing resource group is never
-adopted without that manifest and its per-deployment ownership token.
+adopted without that manifest and its per-deployment ownership marker.
+The marker is visible in resource tags. Keep the local receipt private.
 
-`-Destroy -WhatIf` previews exact cleanup. The real cleanup validates the
-manifest and resource-group ownership tag, preflights shared pricing, deletes
-the exact owned group, and verifies its absence before restoring captured
+`-Destroy -WhatIf` shows the main and managed node group inventories.
+Cleanup requires the recorded cluster UID, managed group name, matching
+`managedBy` reference and resource tags. It checks the exact main group
+resource list and the AKS cluster and group labels on each managed resource.
+Unexpected or untagged resources, missing metadata or older receipts without
+node group proof require manual review. Verify child resources and dependencies
+independently before approving removal. The script repeats both inventories
+after confirmation and verifies both groups are absent before restoring captured
 pre-lab Defender pricing/extensions. A failed or incomplete group deletion keeps
 the current protection and retry manifest. Pricing restore is rechecked for
 concurrent changes and verified before the manifest is removed. A retry accepts
@@ -446,9 +461,9 @@ requested writable values and extension results, then records the writable
 state returned by the pricing PUT as `pricingApplied`. Later reads must match
 that snapshot before automatic rollback or cleanup can replace shared settings.
 Unknown fields, failed reads, and ambiguous writes retain the manifest for
-operator review. Old manifests without `pricingApplied` are recoverable only
-when current normalized pricing exactly matches their captured before-state or
-requested state; extra writable settings are not silently adopted. In
+operator review. A legacy manifest claiming a pricing change without
+`pricingApplied` requires manual reconciliation with subscription activity,
+even if the current values look familiar. In
 particular, do not delete a manifest or edit it to match current pricing merely
 to bypass a drift refusal.
 

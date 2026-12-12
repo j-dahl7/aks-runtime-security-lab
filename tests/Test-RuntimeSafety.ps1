@@ -1,7 +1,13 @@
 #Requires -Version 7.6
 $ErrorActionPreference = 'Stop'
 # 1.1.1.1/32 is synthetic input for mocked Azure responses, never contacted.
-$root = Split-Path -Parent $PSScriptRoot
+$sourceRoot = Split-Path -Parent $PSScriptRoot
+# Copy only test inputs. A real ownership receipt must never enter this harness.
+$fixture = [IO.Directory]::CreateTempSubdirectory('aks-mocked-')
+$Root = $fixture.FullName
+foreach ($part in @('scripts','bicep','workbook','detection','README.md')) {
+    Copy-Item -LiteralPath (Join-Path $sourceRoot $part) -Destination $Root -Recurse
+}
 $statePath = Join-Path $root '.aks-runtime-lab-state-aks-runtime-lab.json'
 if (Test-Path -LiteralPath $statePath) { throw 'Use a fresh checkout without an ownership manifest for mocked tests.' }
 $originalExitCode = $global:LASTEXITCODE
@@ -84,4 +90,8 @@ try {
     $global:LASTEXITCODE = $originalExitCode
     Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
     Remove-Item Function:\az,Function:\kubectl -ErrorAction SilentlyContinue
+    if ($fixture.Parent.FullName -eq ([IO.DirectoryInfo][IO.Path]::GetTempPath()).FullName.TrimEnd([IO.Path]::DirectorySeparatorChar) -and
+        $fixture.Name.StartsWith('aks-mocked-')) {
+        Remove-Item -LiteralPath $fixture.FullName -Recurse -Force
+    }
 }
