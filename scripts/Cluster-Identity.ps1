@@ -47,6 +47,9 @@ function Assert-LiveCluster {
     if ($State.runtimeProof -and ($State.runtimeProof.clusterResourceId -ne $Cluster.id -or $State.runtimeProof.clusterResourceUid -ne $Cluster.resourceUid)) {
         throw 'AKS immutable identity changed; refusing a recreated or foreign cluster.'
     }
+    if ($State.runtimeProof.nodeResourceGroup -and $State.runtimeProof.nodeResourceGroup -ine $Cluster.nodeResourceGroup) {
+        throw 'AKS managed node group changed.'
+    }
 }
 
 function Get-KubeClusterProof {
@@ -76,6 +79,7 @@ function Get-KubeClusterProof {
     }
     return [pscustomobject]@{context=$context; proof=[pscustomobject]@{
         clusterResourceId=[string]$Cluster.id;clusterResourceUid=[string]$Cluster.resourceUid;
+        nodeResourceGroup=[string]$Cluster.nodeResourceGroup
         server=$server;caSha256=$caHash;kubeSystemUid=[string]$namespace.metadata.uid
     }}
 }
