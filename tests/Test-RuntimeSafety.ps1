@@ -19,13 +19,13 @@ $server = 'https://owned.eastus.azmk8s.io:443'
 $ca = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('mock-ca'))
 $caHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Convert]::FromBase64String($ca)))
 $state = @{version=1;projectName='aks-runtime-lab';ownerToken=$owner;subscriptionId=$sub;tenantId=$tenant;resourceGroupId=$rg;
-    apiServerAuthorizedIpRanges=@('1.1.1.1/32'); runtimeProof=@{clusterResourceId="$rg/providers/Microsoft.ContainerService/managedClusters/aks-runtime-lab";clusterResourceUid='immutable-arm-id';server=$server;caSha256=$caHash;kubeSystemUid='immutable-kube-id'}}
+    accessMode='PrivateEntra'; runtimeProof=@{privateFqdn='owned.eastus.azmk8s.io';clusterResourceId="$rg/providers/Microsoft.ContainerService/managedClusters/aks-runtime-lab";clusterResourceUid='immutable-arm-id';server=$server;caSha256=$caHash;kubeSystemUid='immutable-kube-id'}}
 function global:az {
     $global:LASTEXITCODE=0
     $a=@($args)
     if ($a[0] -eq 'account') { return (@{id=$sub;tenantId=$(if($global:AksRuntimeCase -eq 'tenant'){'foreign'}else{$tenant})}|ConvertTo-Json -Compress) }
     if ($a[0] -eq 'group') { return (@{id=$rg;tags=@{'nlzt-owner'=$owner}}|ConvertTo-Json -Compress) }
-    if ($a[0] -eq 'aks') { return (@{id=$state.runtimeProof.clusterResourceId;resourceUid=$(if($global:AksRuntimeCase -eq 'arm-uid'){'recreated'}else{'immutable-arm-id'});fqdn='owned.eastus.azmk8s.io';apiServerAccessProfile=@{authorizedIpRanges=@($(if($global:AksRuntimeCase -eq 'network-drift'){'0.0.0.0/0'}else{'1.1.1.1/32'}))}}|ConvertTo-Json -Depth 8 -Compress) }
+    if ($a[0] -eq 'aks') { return (@{id=$state.runtimeProof.clusterResourceId;resourceUid=$(if($global:AksRuntimeCase -eq 'arm-uid'){'recreated'}else{'immutable-arm-id'});privateFqdn='owned.eastus.azmk8s.io';disableLocalAccounts=$true;aadProfile=@{managed=$true;enableAzureRbac=$true;tenantId=$tenant};apiServerAccessProfile=@{enablePrivateCluster=($global:AksRuntimeCase -ne 'network-drift');enablePrivateClusterPublicFqdn=$false}}|ConvertTo-Json -Depth 8 -Compress) }
     throw "Unexpected Azure command $a"
 }
 function global:kubectl {
