@@ -26,9 +26,10 @@
 .PARAMETER SkipSentinel
     Skip deploying Sentinel analytics rules and workbook.
 
-.PARAMETER ApiServerAuthorizedIpRanges
-    Operator egress IPv4 CIDRs, /24 through /32. Required for first deployment.
-    Owned reruns reuse the exact recorded ranges when this parameter is omitted.
+.PARAMETER PreparePrivateAccess
+    Create private AKS infrastructure and its ownership receipt, then pause for
+    private routing, DNS and separately approved operator access. No permission
+    grants, Defender pricing changes or Kubernetes operations run in this phase.
 
 .PARAMETER KubernetesVersion
     Exact GA patch version for a new cluster. When omitted, resolve the region's
@@ -45,7 +46,7 @@
 
 .PARAMETER EnableSentinelRules
     Enable the three Sentinel analytics rules after query and telemetry review.
-    Without this switch, the script creates or updates these lab rules disabled.
+    Without this switch, new rules start disabled and existing rules retain their enabled state.
 
 .PARAMETER Destroy
     Tear down the lab (delete resource group).
@@ -54,15 +55,15 @@
     Preview all changes without deploying.
 
 .EXAMPLE
-    ./Deploy-Lab.ps1 -Location "eastus" -ApiServerAuthorizedIpRanges '<your-public-egress-ip>/32'
-    Deploy the full lab to East US.
+    ./Deploy-Lab.ps1 -Location "eastus" -PreparePrivateAccess
+    Stage the private cluster before arranging operator access.
 
 .EXAMPLE
-    ./Deploy-Lab.ps1 -Location "eastus" -ApiServerAuthorizedIpRanges '<your-public-egress-ip>/32' -SkipSentinel
+    ./Deploy-Lab.ps1 -Location "eastus" -SkipSentinel
     Deploy infrastructure only, skip Sentinel rules.
 
 .EXAMPLE
-    ./Deploy-Lab.ps1 -Location "eastus" -ApiServerAuthorizedIpRanges '<your-public-egress-ip>/32' -DefenderHelmChartVersion 0.11.5
+    ./Deploy-Lab.ps1 -Location "eastus" -DefenderHelmChartVersion 0.11.5
     Deploy with chart 0.11.5 instead of the script default.
 
 .EXAMPLE
@@ -79,7 +80,7 @@ param(
     [ValidatePattern('^[a-z0-9][a-z0-9-]{1,18}[a-z0-9]$')]
     [string]$ProjectName = 'aks-runtime-lab',
 
-    [string[]]$ApiServerAuthorizedIpRanges = @(),
+    [switch]$PreparePrivateAccess,
 
     [ValidatePattern('^1\.[0-9]+\.[0-9]+$')]
     [string]$KubernetesVersion,
@@ -237,7 +238,7 @@ function Get-CheckedCleanupInventory {
     }
     $cluster = Invoke-AzJson -Arguments @('aks', 'show', '--resource-group', $ResourceGroup,
         '--name', $ProjectName, '--subscription', $subscriptionId, '--output', 'json')
-    Assert-LiveCluster -State $state -Cluster $cluster
+    Assert-LiveCluster -State $state -Cluster $cluster -AllowLegacyCleanup
     if ($cluster.nodeResourceGroup -ine $state.runtimeProof.nodeResourceGroup) {
         throw 'Managed node group relationship changed. Manual review required.'
     }
@@ -855,10 +856,14 @@ Write-Host ""
 # ---------- Pre-flight checks ----------
 Write-Host "[1/7] Pre-flight checks..." -ForegroundColor Yellow
 
-$requiredTools = if ($Destroy -or $WhatIfPreference) { @('az') } else { @('az', 'kubectl', 'helm') }
+if ($PreparePrivateAccess -and ($Destroy -or $EnableSentinelRules)) {
+    throw 'Private access preparation cannot be combined with destruction or rule activation.'
+}
+$requiredTools = if ($Destroy -or $WhatIfPreference -or $PreparePrivateAccess) { @('az') } else { @('az', 'kubectl', 'kubelogin', 'helm') }
 $toolInstallLinks = @{
     az      = 'https://learn.microsoft.com/cli/azure/install-azure-cli'
     kubectl = 'https://kubernetes.io/docs/tasks/tools/'
+    kubelogin = 'https://learn.microsoft.com/azure/aks/kubelogin-authentication'
     helm    = 'https://helm.sh/docs/intro/install/'
 }
 foreach ($tool in $requiredTools) {
@@ -971,13 +976,16 @@ if ($Destroy) {
     return
 }
 
-if ($state.apiServerAuthorizedIpRanges) {
-    if ($ApiServerAuthorizedIpRanges.Count -and (@($ApiServerAuthorizedIpRanges | Sort-Object) -join ',') -ne (@($state.apiServerAuthorizedIpRanges | Sort-Object) -join ',')) {
-        throw 'Owned reruns must use the exact recorded API server authorized ranges.'
-    }
-    $ApiServerAuthorizedIpRanges = @($state.apiServerAuthorizedIpRanges)
+if ($state -and $state.accessMode -cne 'PrivateEntra') {
+    throw 'Legacy public cluster receipt. Use a new project for private AKS or review cleanup with the original receipt.'
 }
-Assert-ApiServerRanges -Ranges $ApiServerAuthorizedIpRanges
+if ($PreparePrivateAccess -and $existingResourceGroup) {
+    throw 'Preparation requires a new cluster. Resume without -PreparePrivateAccess.'
+}
+if ($env:KUBECONFIG -and (-not [IO.Path]::IsPathFullyQualified($env:KUBECONFIG) -or
+        $env:KUBECONFIG.Contains([IO.Path]::PathSeparator))) {
+    throw 'Use one absolute KUBECONFIG file for the private lab.'
+}
 $liveCluster = $null
 if ($existingResourceGroup) {
     $liveCluster = Invoke-AzJson -Arguments @('aks', 'show', '--resource-group', $ResourceGroup, '--name', $ProjectName, '--subscription', $subscriptionId, '--output', 'json')
@@ -987,7 +995,7 @@ if ($existingResourceGroup) {
 $helmRollbackArgument = '--atomic'
 $sensorChartVersion = $null
 $verifiedChartVersion = $null
-if (-not $Destroy -and -not $WhatIfPreference) {
+if (-not $Destroy -and -not $WhatIfPreference -and -not $PreparePrivateAccess) {
     $helmVersion = [string](helm version --short)
     Assert-LastExitCode -Action 'Helm version lookup'
     if ($helmVersion -notmatch '^v([34])\.') { throw 'Use a supported Helm 3 or 4 release; the installed major version could not be verified.' }
@@ -1033,7 +1041,7 @@ else {
         ownerToken = $ownerToken
         subscriptionId = $subscriptionId
         tenantId = [string]$account.tenantId
-        apiServerAuthorizedIpRanges = @($ApiServerAuthorizedIpRanges)
+        accessMode = 'PrivateEntra'
         kubernetesVersion = $resolvedVersion
         resourceGroupId = $resourceGroupId
         workspaceId = $workspaceId
@@ -1052,6 +1060,10 @@ else {
 if (-not $state.kubernetesVersion) { $state | Add-Member NoteProperty kubernetesVersion $resolvedVersion }
 
 if ($WhatIfPreference) {
+    if ($PreparePrivateAccess) {
+        Write-Host 'Deployment Preview Only. Stage private AKS infrastructure and receipt, then stop before pricing, kubeconfig and Helm.'
+        return
+    }
     $sentinelPreview = if ($SkipSentinel) { 'Skip Sentinel rules and workbook' } else { 'Preflight and deploy 3 owned Sentinel rules and 1 owned workbook' }
     $sensorChartPreview = if ($DefenderHelmChartVersion) {
         "$DefenderHelmChartVersion (requested with -DefenderHelmChartVersion)"
@@ -1068,7 +1080,7 @@ if ($WhatIfPreference) {
 No Azure, Kubernetes, Helm, kubeconfig, or local secret-file mutations were performed.
 
 Planned changes:
-  - Deploy AKS cluster: $ProjectName (Kubernetes $resolvedVersion, 1 node, Standard_D4s_v3)
+  - Deploy private Entra-only AKS cluster: $ProjectName (Kubernetes $resolvedVersion, 1 node, Standard_D4s_v3)
   - Deploy workspace:   $WorkspaceName
   - Merge required Defender for Containers settings while preserving other extensions/properties
   - Replace the managed AKS Defender profile with the Defender Helm chart
@@ -1084,7 +1096,7 @@ Manual step after a real deployment:
 }
 
 if (
-    $defenderPlanNeedsUpdate -and
+    -not $PreparePrivateAccess -and $defenderPlanNeedsUpdate -and
     $env:CONFIRM_SUBSCRIPTION_SCOPE -ne 'ENABLE-DEFENDER-FOR-CONTAINERS'
 ) {
     throw @'
@@ -1094,13 +1106,11 @@ No deployment changes were made.
 '@
 }
 
-if ($defenderPlanNeedsUpdate) { $state.pricingPhase = 'Planned' }
 if (-not (Test-Path -LiteralPath $StatePath)) {
     Write-LabState -State $state
 }
 else {
     $state | Add-Member -NotePropertyName tenantId -NotePropertyValue ([string]$account.tenantId) -Force
-    $state | Add-Member -NotePropertyName apiServerAuthorizedIpRanges -NotePropertyValue @($ApiServerAuthorizedIpRanges) -Force
     Write-LabState -State $state
 }
 
@@ -1121,7 +1131,7 @@ if ($PSCmdlet.ShouldProcess("Subscription", "Deploy Bicep template")) {
         --subscription $subscriptionId `
         --location $Location `
         --template-file $bicepPath `
-        --parameters projectName=$ProjectName location=$Location ownerToken=$ownerToken kubernetesVersion=$resolvedVersion "apiServerAuthorizedIpRanges=$(ConvertTo-Json -InputObject @($ApiServerAuthorizedIpRanges) -Compress)" `
+        --parameters projectName=$ProjectName location=$Location ownerToken=$ownerToken kubernetesVersion=$resolvedVersion `
         --query 'properties.outputs' -o json | ConvertFrom-Json
     Assert-LastExitCode -Action 'AKS lab infrastructure deployment'
 
@@ -1148,8 +1158,43 @@ if ($PSCmdlet.ShouldProcess("Subscription", "Deploy Bicep template")) {
 }
 else { throw 'Infrastructure deployment declined. Deployment incomplete. Keep the receipt.' }
 
+# Persist ARM identity before private network and operator RBAC setup. A
+# pending receipt cannot authorize runtime operations or replace a prior proof.
+if (-not $state.runtimeProof) {
+    $pending = [pscustomobject]@{
+        pendingPrivateAccess = $true
+        clusterResourceId = [string]$liveCluster.id
+        clusterResourceUid = [string]$liveCluster.resourceUid
+        nodeResourceGroup = [string]$liveCluster.nodeResourceGroup
+        privateFqdn = [string]$liveCluster.privateFqdn
+    }
+    if ($state -is [System.Collections.IDictionary]) { $state['runtimeProof'] = $pending }
+    else { $state | Add-Member -NotePropertyName runtimeProof -NotePropertyValue $pending -Force }
+    Write-LabState -State $state
+}
+if ($PreparePrivateAccess) {
+    Write-Host 'Private infrastructure provisioned. Charges can accrue. Follow the private access instructions before resuming.'
+    return
+}
+
+# Check network and authenticated Kubernetes access before any pricing write.
+Write-Host "`n[3/7] Checking private AKS access..." -ForegroundColor Yellow
+if ($PSCmdlet.ShouldProcess($clusterName, "Get AKS credentials")) {
+    $fileArgs = if ($env:KUBECONFIG) { @('--file', $env:KUBECONFIG) } else { @() }
+    az aks get-credentials `
+        --subscription $subscriptionId `
+        --resource-group $ResourceGroup `
+        --name $clusterName `
+        --format exec --context "nlzt-$ownerToken" --overwrite-existing @fileArgs
+    Assert-LastExitCode -Action 'AKS kubeconfig update'
+    $identity = Get-KubeClusterProof -State $state -Cluster $liveCluster -Initialize
+    $state.runtimeProof = $identity.proof
+    Write-LabState -State $state
+}
+else { throw 'AKS credential setup declined. Deployment incomplete. Keep the receipt.' }
+
 # ---------- Enable Defender for Containers ----------
-Write-Host "`n[3/7] Enabling Defender for Containers plan..." -ForegroundColor Yellow
+Write-Host "`n[4/7] Enabling Defender for Containers plan..." -ForegroundColor Yellow
 
 if ($defenderPlanNeedsUpdate -and $PSCmdlet.ShouldProcess("Subscription", "Enable Defender for Containers")) {
     $latestPricing = Invoke-AzJson -Arguments @('rest', '--method', 'GET', '--url', $pricingUrl, '--only-show-errors', '--output', 'json')
@@ -1189,26 +1234,6 @@ else {
     Write-Host "  Defender for Containers: Required subscription settings already enabled" -ForegroundColor Green
 }
 
-# ---------- Get AKS Credentials ----------
-Write-Host "`n[4/7] Getting AKS credentials..." -ForegroundColor Yellow
-
-if ($PSCmdlet.ShouldProcess($clusterName, "Get AKS credentials")) {
-    az aks get-credentials `
-        --subscription $subscriptionId `
-        --resource-group $ResourceGroup `
-        --name $clusterName `
-        --overwrite-existing
-    Assert-LastExitCode -Action 'AKS kubeconfig update'
-
-    $identity = Get-KubeClusterProof -State $state -Cluster $liveCluster
-    if ($state -is [System.Collections.IDictionary]) { $state['runtimeProof'] = $identity.proof }
-    else { $state | Add-Member -NotePropertyName runtimeProof -NotePropertyValue $identity.proof -Force }
-    Write-LabState -State $state
-
-    Write-Host "  Verified kubectl context: $($identity.context)" -ForegroundColor Green
-}
-else { throw 'AKS credential setup declined. Deployment incomplete. Keep the receipt.' }
-
 # ---------- Deploy Defender Sensor via Helm ----------
 Write-Host "`n[5/7] Deploying Defender sensor via Helm (with anti-malware)..." -ForegroundColor Yellow
 
@@ -1221,6 +1246,7 @@ if ($PSCmdlet.ShouldProcess($clusterName, "Deploy Defender sensor via Helm")) {
         --output json
     Assert-LastExitCode -Action 'AKS cluster state lookup'
     $cluster = ($clusterJson -join "`n") | ConvertFrom-Json
+    Assert-LiveCluster -State $state -Cluster $cluster
     $clusterRegion = [string]$cluster.location
     $clusterId = [string]$cluster.id
     if (-not $clusterRegion -or -not $clusterId) {
@@ -1450,11 +1476,15 @@ if (-not $SkipSentinel) {
     $rules = @(
         @{
             slug     = 'binary-drift-prod'
-            name     = 'LAB - Binary Drift in Production Namespace'
+            name     = 'LAB - Binary Drift Across Namespaces'
+            legacyName = 'LAB - Binary Drift in Production Namespace'
             severity = 'High'
             query    = @'
-union isfuzzy=true (datatable(TimeGenerated:datetime,AlertType:string,AlertName:string,Entities:string,ExtendedProperties:string,CompromisedEntity:string,AlertSeverity:string)[]), (SecurityAlert | where ingestion_time() > ago(5m))
-| where AlertType has_any ("DriftDetection", "BinaryDrift") or AlertName has "drift"
+union isfuzzy=true (datatable(TimeGenerated:datetime,ResourceId:string,SystemAlertId:string,AlertType:string,AlertName:string,Entities:string,ExtendedProperties:string,CompromisedEntity:string,AlertSeverity:string)[]), (SecurityAlert | where ingestion_time() > ago(10m))
+| where AlertType has_any ("DriftDetection", "BinaryDrift")
+    or AlertName has "drift"
+| extend SourceEventId = iff(isnotempty(SystemAlertId), SystemAlertId, tostring(new_guid()))
+| summarize arg_max(TimeGenerated, *) by ResourceId, SourceEventId
 | extend ParsedEntities = parse_json(Entities)
 | extend ExtProps = parse_json(ExtendedProperties)
 | mv-expand Entity = ParsedEntities
@@ -1464,9 +1494,9 @@ union isfuzzy=true (datatable(TimeGenerated:datetime,AlertType:string,AlertName:
 | extend Namespace = tostring(Entity.Pod.Namespace.Name)
 | extend ClusterName = CompromisedEntity
 | extend DriftedBinary = tostring(ExtProps["Suspicious Process"])
-| where Namespace in ("default", "production", "kube-system", "runtime-security-tests")
 | where isnotempty(ContainerName)
-| project TimeGenerated, AlertSeverity, ClusterName, Namespace, PodName, ContainerName, DriftedBinary
+| project TimeGenerated, ResourceId, SourceEventId, AlertSeverity, ClusterName,
+    Namespace, PodName, ContainerName, DriftedBinary
 '@
             tactics  = @('Execution', 'CommandAndControl')
             techniques = @('T1059', 'T1105')
@@ -1476,8 +1506,11 @@ union isfuzzy=true (datatable(TimeGenerated:datetime,AlertType:string,AlertName:
             name     = 'LAB - Container Malware Detected'
             severity = 'High'
             query    = @'
-union isfuzzy=true (datatable(TimeGenerated:datetime,AlertType:string,AlertName:string,Entities:string,ExtendedProperties:string,CompromisedEntity:string,AlertSeverity:string)[]), (SecurityAlert | where ingestion_time() > ago(5m))
-| where AlertType has "MalwareDetected" or AlertName has_any ("malware", "Malicious file")
+union isfuzzy=true (datatable(TimeGenerated:datetime,ResourceId:string,SystemAlertId:string,AlertType:string,AlertName:string,Entities:string,ExtendedProperties:string,CompromisedEntity:string,AlertSeverity:string)[]), (SecurityAlert | where ingestion_time() > ago(10m))
+| where AlertType has "MalwareDetected"
+    or AlertName has_any ("malware", "Malicious file")
+| extend SourceEventId = iff(isnotempty(SystemAlertId), SystemAlertId, tostring(new_guid()))
+| summarize arg_max(TimeGenerated, *) by ResourceId, SourceEventId
 | extend ParsedEntities = parse_json(Entities)
 | extend ExtProps = parse_json(ExtendedProperties)
 | mv-expand Entity = ParsedEntities
@@ -1490,7 +1523,9 @@ union isfuzzy=true (datatable(TimeGenerated:datetime,AlertType:string,AlertName:
 | extend FilePath = tostring(ExtProps["Suspicious Process"])
 | extend ActionTaken = tostring(ExtProps["Action Taken"])
 | where isnotempty(ContainerName)
-| project TimeGenerated, AlertSeverity, MalwareName, FilePath, ActionTaken, ClusterName, Namespace, PodName, ContainerName
+| project TimeGenerated, ResourceId, SourceEventId, AlertSeverity, MalwareName,
+    FilePath, ActionTaken, ClusterName, Namespace,
+    PodName, ContainerName
 '@
             tactics  = @('Execution', 'CommandAndControl')
             techniques = @('T1204', 'T1105')
@@ -1502,7 +1537,7 @@ union isfuzzy=true (datatable(TimeGenerated:datetime,AlertType:string,AlertName:
             query    = @'
 AzureDiagnostics
 | where Category == "kube-audit"
-| where ingestion_time() > ago(5m)
+| where ingestion_time() > ago(10m)
 | extend RequestObject = parse_json(log_s)
 | extend Verb = tostring(RequestObject.verb)
 | extend RequestURI = tostring(RequestObject.requestURI)
@@ -1513,12 +1548,31 @@ AzureDiagnostics
 | where RequestURI has "/exec"
 | extend PodName = extract(@"/pods/([^/]+)/exec", 1, RequestURI)
 | extend Namespace = extract(@"namespaces/([^/]+)/", 1, RequestURI)
-| project TimeGenerated, Username, SourceIP, PodName, Namespace, UserAgent, RequestURI
+| extend ResourceId = tostring(_ResourceId), AuditId = tostring(RequestObject.auditID)
+| extend SourceEventId = iff(isnotempty(AuditId), AuditId, tostring(new_guid()))
+| summarize arg_max(TimeGenerated, *) by ResourceId, SourceEventId
+| extend AccountName = extract(@"^([^@]+)@[^@]+$", 1, Username), AccountSuffix = extract(@"^[^@]+@([^@]+)$", 1, Username)
+| project TimeGenerated, ResourceId, SourceEventId, Username, AccountName, AccountSuffix, SourceIP,
+    PodName, Namespace, UserAgent, RequestURI
 '@
             tactics  = @('Execution')
             techniques = @('T1609')
         }
     )
+
+    function Read-OwnedRule($rule) {
+        $actual = Invoke-AzJson -Arguments @('rest','--method','GET','--url',$rule.url,'--only-show-errors','--output','json') -NotFoundIsNull
+        if ($null -eq $actual) { return $null }
+        if ($actual.name -ine $rule.id -or $actual.kind -cne 'Scheduled' -or
+            $actual.properties.displayName -isnot [string] -or
+            $actual.properties.displayName -cnotin @($rule.name, $rule.legacyName) -or
+            $actual.properties.description -isnot [string] -or
+            $actual.properties.description -cnotmatch [regex]::Escape("[Owner: $ownerToken]") -or
+            $actual.properties.enabled -isnot [bool]) {
+            throw 'Refusing to overwrite a Sentinel rule with unverified ownership or enabled state.'
+        }
+        return $actual
+    }
 
     $listedRules = [Collections.Generic.List[object]]::new()
     $seenPages = [Collections.Generic.HashSet[string]]::new()
@@ -1548,13 +1602,9 @@ AzureDiagnostics
         $ruleUrl = "$baseUrl/${ruleId}?api-version=$apiVersion"
         $rule['id'] = $ruleId
         $rule['url'] = $ruleUrl
-        $exactRule = Invoke-AzJson -Arguments @('rest', '--method', 'GET', '--url', $ruleUrl, '--only-show-errors', '--output', 'json') -NotFoundIsNull
-        if ($exactRule -and (
-            $exactRule.properties.displayName -ne $rule.name -or
-            $exactRule.properties.description -notmatch [regex]::Escape("[Owner: $ownerToken]")
-        )) {
-            throw "Refusing to overwrite Sentinel rule '$ruleId': provenance does not match."
-        }
+        $exactRule = Read-OwnedRule $rule
+        $rule.previous = $exactRule
+        $rule.enabled = [bool]($EnableSentinelRules -or ($exactRule -and $exactRule.properties.enabled))
         $nameCollisions = @($listedRules | Where-Object {
             $_.properties.displayName -eq $rule.name -and $_.name -ne $ruleId
         })
@@ -1649,13 +1699,39 @@ AzureDiagnostics
 
     else { throw 'Connector creation declined. Deployment incomplete.' }
     foreach ($rule in $rules) {
+        $mappings = @(
+            @{ entityType='AzureResource'; fieldMappings=@(@{ identifier='ResourceId'; columnName='ResourceId' }) }
+        )
+        if ($rule.slug -eq 'kubectl-exec') {
+            $mappings += @(
+                @{ entityType='IP'; fieldMappings=@(@{ identifier='Address'; columnName='SourceIP' }) }
+                @{ entityType='Account'; fieldMappings=@(
+                    @{ identifier='Name'; columnName='AccountName' }
+                    @{ identifier='UPNSuffix'; columnName='AccountSuffix' }
+                ) }
+            )
+        }
         $body = @{
             kind       = 'Scheduled'
             properties = @{
                 displayName          = $rule.name
                 description          = "AKS Runtime Security Lab - $($rule.name)`n`n[Owner: $ownerToken]"
                 severity             = $rule.severity
-                enabled              = [bool]$EnableSentinelRules
+                enabled              = $rule.enabled
+                entityMappings       = $mappings
+                customDetails        = @{ SourceEventId = 'SourceEventId' }
+                eventGroupingSettings = @{ aggregationKind = 'AlertPerResult' }
+                incidentConfiguration = @{
+                    createIncident = $true
+                    groupingConfiguration = @{
+                        enabled = $true
+                        reopenClosedIncident = $false
+                        lookbackDuration = 'PT15M'
+                        matchingMethod = 'Selected'
+                        groupByEntities = @('AzureResource')
+                        groupByCustomDetails = @('SourceEventId')
+                    }
+                }
                 query                = $rule.query
                 queryFrequency       = 'PT5M'
                 queryPeriod          = 'PT1H'
@@ -1669,8 +1745,17 @@ AzureDiagnostics
         } | ConvertTo-Json -Depth 10
 
         if ($PSCmdlet.ShouldProcess($rule.name, 'Create or update exact owned Sentinel analytics rule')) {
+            $latest = Read-OwnedRule $rule
+            if ([bool]$latest -ne [bool]$rule.previous -or ($latest -and
+                ($latest.properties.enabled -ne $rule.previous.properties.enabled -or $latest.etag -cne $rule.previous.etag))) {
+                throw 'Sentinel rule changed during confirmation. Reconcile before retrying.'
+            }
             az rest --method PUT --url $rule.url --body $body --headers 'Content-Type=application/json' -o none 2>$null
             Assert-LastExitCode -Action "Sentinel rule deployment for $($rule.name)"
+            $verified = Read-OwnedRule $rule
+            if (-not $verified -or $verified.properties.enabled -ne $rule.enabled) {
+                throw 'Sentinel rule enabled state could not be verified. Reconcile before retrying.'
+            }
             Write-Host "  Rule: $($rule.name)" -ForegroundColor Green
         }
         else { throw 'Sentinel rule update declined. Deployment incomplete.' }
@@ -1707,8 +1792,11 @@ $script:PricingRollbackContext = $null
 $sentinelSummary = if ($SkipSentinel) {
     'Skipped by request'
 }
-elseif ($EnableSentinelRules) {
+elseif (@($rules | Where-Object enabled).Count -eq 3) {
     '3 enabled owned analytics rules + 1 owned workbook'
+}
+elseif (@($rules | Where-Object enabled).Count) {
+    "$(@($rules | Where-Object enabled).Count) of 3 owned analytics rules enabled + 1 owned workbook"
 }
 else {
     '3 disabled owned analytics rules + 1 owned workbook (review before enabling)'
