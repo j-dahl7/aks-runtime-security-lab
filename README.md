@@ -46,7 +46,7 @@ pwsh -NoProfile -File tests/Test-AzJson.ps1
 ```
 
 It mocks Azure CLI, Kubernetes, and Helm to exercise ownership refusal, exact
-stale-resource cleanup, `-WhatIf`, pricing/profile rollback, readiness,
+cluster-wide conflict refusal, `-WhatIf`, pricing/profile rollback, readiness,
 Defender chart-version selection and refusal of unpublished tags, and
 default-disabled/explicitly-enabled rules. Its mocked registry serves the GA
 `0.11` chart tags listed below and never contacts MCR. It refuses to run over
@@ -360,7 +360,11 @@ execution. Inspect the configured anti-malware action and Defender security
 alerts. Policy propagation can take up to 30 minutes, and subsequent alert
 delivery has variable latency.
 
+If deployment finds conflicting cluster-wide objects without the expected Helm release, stop and verify each UID, owner, live custom resource and dependent binding separately. The installer does no object cleanup. For legacy, planned or attempted pricing records, retain the file and reconcile it with subscription activity and current billing with the subscription owner. Only an applied receipt for the same run permits automatic restoration. An intervening change between verification and a write remains possible.
+
 ### Test 3: Gated Deployment
+
+Treat every failed CLI request as inconclusive until a matching Admission Monitoring record confirms the cluster, namespace, pod, image, time, decision and rule.
 
 The default image is shown in Microsoft's sample denial message; Microsoft
 does not promise it is a test fixture for your subscription. For a controlled

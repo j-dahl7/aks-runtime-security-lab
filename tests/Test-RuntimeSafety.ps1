@@ -42,6 +42,7 @@ function global:kubectl {
     $global:AksRuntimeMutations.Add(($a -join ' '))
     if ($a[0] -eq 'run') {
         if ($global:AksRuntimeCase -eq 'pod-collision') { $global:LASTEXITCODE=1; return 'AlreadyExists' }
+        if ($global:AksRuntimeCase -like 'gating:*') { $global:LASTEXITCODE=1; return $global:AksRuntimeCase }
         $labels=@($a|Where-Object {$_ -like '--labels=*'})[0]
         $global:AksRuntimeCreatedRun=($labels -split 'nlzt-run=')[1]
         return (@{metadata=@{name=$a[1];uid='created-pod';labels=@{'nlzt-owner'=$owner;'nlzt-run'=$global:AksRuntimeCreatedRun}}}|ConvertTo-Json -Depth 8 -Compress)
@@ -72,6 +73,10 @@ try {
     $global:AksRuntimeMutations=[Collections.Generic.List[string]]::new()
     & (Join-Path $root 'scripts/Test-RuntimeSecurity.ps1') -SkipDrift -SkipMalware *> $null
     if (@($global:AksRuntimeMutations | Where-Object {$_ -match '^run vuln-test-'}).Count -ne 1 -or $global:AksRuntimeMutations -match '^(delete|exec) ') { throw 'Gated scenario unexpectedly deleted or executed an existing pod.' }
+    foreach ($global:AksRuntimeCase in @('gating:Forbidden','gating:admission webhook timeout','gating:admission webhook denied the request')) {
+        $out = & (Join-Path $root 'scripts/Test-RuntimeSecurity.ps1') -SkipDrift -SkipMalware 6>&1 | Out-String
+        if ($out -notmatch 'Inconclusive' -or $out -notmatch 'matching Admission Monitoring decision') { throw 'A CLI failure alone cannot establish a policy decision.' }
+    }
     Write-Host 'PASS: 8 foreign-target refusal fixtures, 3 failed/replaced/unready pod fixtures, and 3 owned scenario fixtures.'
 } finally {
     Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue

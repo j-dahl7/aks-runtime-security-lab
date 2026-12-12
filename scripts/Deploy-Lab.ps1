@@ -238,7 +238,7 @@ function Write-LabState {
     param([Parameter(Mandatory)]$State)
 
     if (-not $PSCmdlet.ShouldProcess($StatePath, 'Write ownership and rollback manifest before cloud mutation')) {
-        return
+        throw 'A durable ownership receipt is required before continuing.'
     }
 
     $temporary = "$StatePath.$([guid]::NewGuid().ToString('N')).tmp"
@@ -479,12 +479,14 @@ function Assert-DesiredPricingApplied {
     }
 }
 
-function Get-AppliedPricingState {
+function Assert-PricingReceipt {
     param([Parameter(Mandatory)]$State)
-    # Old manifests can be recovered only when the normalized requested state
-    # matches exactly. Never adopt an arbitrary current shared configuration.
-    if ($State.pricingApplied) { return $State.pricingApplied }
-    return $State.pricingDesired
+    if ($State.pricingPhase -notin @('Unchanged','Applied','Restored') -or
+        $State.pricingChanged -isnot [bool] -or
+        $State.pricingChanged -ne ($State.pricingPhase -eq 'Applied') -or
+        ($State.pricingChanged -and (-not $State.pricingApplied -or $State.pricingOwner -cne $State.ownerToken))) {
+        throw 'Missing, interrupted or legacy pricing receipt. Independently review subscription history and the retained manifest before continuing.'
+    }
 }
 
 function Restore-PricingIfUnchanged {
@@ -499,6 +501,11 @@ function Restore-PricingIfUnchanged {
         throw "Refusing to restore Defender pricing after $Reason because the shared setting changed after this lab wrote it."
     }
     $null = Set-PricingProperties -Url $Context.url -Properties $Context.before -Action "Defender pricing restore after $Reason"
+    $check = Invoke-AzJson -Arguments @('rest', '--method', 'GET', '--url', $Context.url, '--only-show-errors', '--output', 'json')
+    if ((Get-PricingFingerprint $check.properties) -ne (Get-PricingFingerprint $Context.before)) { throw 'Restore not verified.' }
+    $Context.state.pricingPhase = 'Restored'
+    $Context.state.pricingChanged = $false
+    Write-LabState $Context.state
 }
 
 trap {
@@ -685,7 +692,7 @@ function Get-ConflictingDefenderPolicyAssignments {
     return @($conflicts | Sort-Object -Property id -Unique)
 }
 
-function Get-StaleDefenderClusterResources {
+function Get-ConflictingDefenderClusterResources {
     param([Parameter(Mandatory)][string]$Context)
     $resourceSelectors = @(
         @{ Kind = 'crd'; Name = 'policies.defender.microsoft.com' },
@@ -836,12 +843,13 @@ if ($Destroy) {
         throw "Cleanup requires the exact ownership manifest: $StatePath"
     }
 
+    Assert-PricingReceipt $state
     $pricingCurrent = $null
     $pricingAlreadyRestored = $false
     if ([bool]$state.pricingChanged) {
         $pricingCurrent = Invoke-AzJson -Arguments @('rest', '--method', 'GET', '--url', $pricingUrl, '--only-show-errors', '--output', 'json')
         $pricingAlreadyRestored = (Get-PricingFingerprint $pricingCurrent.properties) -eq (Get-PricingFingerprint $state.pricingBefore)
-        if (-not $pricingAlreadyRestored -and (Get-PricingFingerprint $pricingCurrent.properties) -ne (Get-PricingFingerprint (Get-AppliedPricingState $state))) {
+        if (-not $pricingAlreadyRestored -and (Get-PricingFingerprint $pricingCurrent.properties) -ne (Get-PricingFingerprint $state.pricingApplied)) {
             throw 'Refusing cleanup because the shared Defender pricing setting changed after this lab configured it.'
         }
     }
@@ -860,11 +868,16 @@ if ($Destroy) {
         # makes a failed restore (or a prior successful restore) safely resumable.
         if ([bool]$state.pricingChanged -and -not $pricingAlreadyRestored) {
             $pricingLatest = Invoke-AzJson -Arguments @('rest', '--method', 'GET', '--url', $pricingUrl, '--only-show-errors', '--output', 'json')
-            if ((Get-PricingFingerprint $pricingLatest.properties) -ne (Get-PricingFingerprint (Get-AppliedPricingState $state))) { throw 'Shared pricing changed during deletion; manifest retained and pricing not overwritten.' }
+            if ((Get-PricingFingerprint $pricingLatest.properties) -ne (Get-PricingFingerprint $state.pricingApplied)) { throw 'Shared pricing changed during deletion; manifest retained and pricing not overwritten.' }
             if (-not $PSCmdlet.ShouldProcess('Defender for Containers pricing', 'Restore captured pre-lab shared setting after verified deletion')) { return }
             $null = Set-PricingProperties -Url $pricingUrl -Properties $state.pricingBefore -Action 'Defender for Containers pricing restore'
             $restored = Invoke-AzJson -Arguments @('rest', '--method', 'GET', '--url', $pricingUrl, '--only-show-errors', '--output', 'json')
             if ((Get-PricingFingerprint $restored.properties) -ne (Get-PricingFingerprint $state.pricingBefore)) { throw 'Shared pricing restore was not verified; manifest retained.' }
+        }
+        if ($state.pricingChanged) {
+            $state.pricingPhase = 'Restored'
+            $state.pricingChanged = $false
+            Write-LabState $state
         }
         if ($PSCmdlet.ShouldProcess($StatePath, 'Remove ownership manifest after verified cleanup')) {
             Remove-Item -LiteralPath $StatePath -Force
@@ -914,15 +927,16 @@ $currentPricingResource = Invoke-AzJson -Arguments @('rest', '--method', 'GET', 
 $currentPricing = Get-WritablePricingProperties $currentPricingResource.properties
 
 if ($state) {
+    Assert-PricingReceipt $state
     $pricingBefore = $state.pricingBefore
     $desiredPricing = $state.pricingDesired
     $currentFingerprint = Get-PricingFingerprint $currentPricing
     $beforeFingerprint = Get-PricingFingerprint $pricingBefore
-    $desiredFingerprint = Get-PricingFingerprint (Get-AppliedPricingState $state)
-    if ($currentFingerprint -ne $beforeFingerprint -and $currentFingerprint -ne $desiredFingerprint) {
-        throw 'Shared Defender pricing drifted from both the captured before-state and this lab desired-state.'
+    $expected = if ($state.pricingChanged) { $state.pricingApplied } else { $pricingBefore }
+    if ($currentFingerprint -ne (Get-PricingFingerprint $expected)) {
+        throw 'Shared Defender pricing drifted from the verified receipt. Review independently.'
     }
-    $defenderPlanNeedsUpdate = $currentFingerprint -ne $desiredFingerprint
+    $defenderPlanNeedsUpdate = -not $state.pricingChanged -and $currentFingerprint -ne (Get-PricingFingerprint $desiredPricing)
     $ownerToken = [string]$state.ownerToken
 }
 else {
@@ -941,7 +955,10 @@ else {
         kubernetesVersion = $resolvedVersion
         resourceGroupId = $resourceGroupId
         workspaceId = $workspaceId
-        pricingChanged = $defenderPlanNeedsUpdate
+        pricingPhase = 'Unchanged'
+        pricingChanged = $false
+        pricingApplied = $null
+        pricingOwner = $null
         pricingBefore = $pricingBefore
         pricingDesired = $desiredPricing
         sentinelRules = @($ruleSlugs | ForEach-Object {
@@ -995,6 +1012,7 @@ No deployment changes were made.
 '@
 }
 
+if ($defenderPlanNeedsUpdate) { $state.pricingPhase = 'Planned' }
 if (-not (Test-Path -LiteralPath $StatePath)) {
     Write-LabState -State $state
 }
@@ -1045,20 +1063,24 @@ if ($defenderPlanNeedsUpdate -and $PSCmdlet.ShouldProcess("Subscription", "Enabl
     if ((Get-PricingFingerprint $latestPricing.properties) -ne (Get-PricingFingerprint $currentPricing)) {
         throw 'Shared Defender pricing changed during infrastructure deployment; no pricing write was attempted.'
     }
-    $script:PricingRollbackContext = [pscustomobject]@{
-        url = $pricingUrl
-        before = $pricingBefore
-        desired = $desiredPricing
-    }
+    $state.pricingPhase = 'Attempted'
+    Write-LabState $state
     $appliedResponse = Set-PricingProperties -Url $pricingUrl -Properties $desiredPricing -Action 'Defender for Containers configuration'
     # Bind rollback/drift checks to the PUT response, not a later GET that may
     # contain another operator's change. This is best-effort compare-before-write;
     # the pricing API does not expose a conditional-write token in this contract.
     $appliedPricing = Get-WritablePricingProperties $appliedResponse
-    $script:PricingRollbackContext.desired = $appliedPricing
-    if ($state -is [System.Collections.IDictionary]) { $state.pricingApplied = $appliedPricing }
-    else { $state | Add-Member -MemberType NoteProperty -Name pricingApplied -Value $appliedPricing -Force }
+    $state.pricingApplied = $appliedPricing
+    $state.pricingChanged = $true
+    $state.pricingOwner = $state.ownerToken
+    $state.pricingPhase = 'Applied'
     Write-LabState $state
+    $script:PricingRollbackContext = [pscustomobject]@{
+        url = $pricingUrl
+        before = $pricingBefore
+        desired = $appliedPricing
+        state = $state
+    }
     Assert-DesiredPricingApplied -Actual $appliedResponse -Desired $desiredPricing
     $writtenPricing = Invoke-AzJson -Arguments @('rest', '--method', 'GET', '--url', $pricingUrl, '--only-show-errors', '--output', 'json')
     if ((Get-PricingFingerprint $writtenPricing.properties) -ne (Get-PricingFingerprint $appliedPricing)) {
@@ -1155,11 +1177,12 @@ if ($PSCmdlet.ShouldProcess($clusterName, "Deploy Defender sensor via Helm")) {
         $_.name -eq $DefenderHelmReleaseName
     })
     $currentReleaseExists = $currentRelease.Count -gt 0
-    $staleClusterResources = @(if (-not $currentReleaseExists) {
-        Get-StaleDefenderClusterResources -Context $identity.context
+    $conflictingClusterResources = @(if (-not $currentReleaseExists) {
+        Get-ConflictingDefenderClusterResources -Context $identity.context
     })
-    if ($staleClusterResources.Count -gt 0) {
-        Write-Host "  Found $($staleClusterResources.Count) stale managed-sensor cluster resource(s); exact known resources will be removed before Helm." -ForegroundColor Yellow
+    if ($conflictingClusterResources.Count -gt 0) {
+        $inventory = ($conflictingClusterResources | ForEach-Object { "$($_.Kind)/$($_.Name)" }) -join ', '
+        throw "Cluster-wide resource conflict: $inventory. Inventory only. Verify object UIDs, ownership and dependencies separately before any cleanup."
     }
 
     # An omitted -DefenderHelmChartVersion keeps the installed chart version, so
@@ -1237,11 +1260,6 @@ if ($PSCmdlet.ShouldProcess($clusterName, "Deploy Defender sensor via Helm")) {
                 --tags "${DefenderExclusionTag}=true" `
                 --output none
             Assert-LastExitCode -Action 'Applying the Defender Helm-management exclusion tag'
-
-            foreach ($resource in $staleClusterResources) {
-                kubectl --context $identity.context delete $resource.Kind $resource.Name --ignore-not-found 2>$null
-                Assert-LastExitCode -Action "Removing stale $($resource.Kind)/$($resource.Name)"
-            }
 
             helm upgrade --install $DefenderHelmReleaseName `
                 $DefenderHelmChart `
@@ -1404,8 +1422,25 @@ AzureDiagnostics
         }
     )
 
-    $listedRulesResponse = Invoke-AzJson -Arguments @('rest', '--method', 'GET', '--url', "$baseUrl`?api-version=$apiVersion", '--only-show-errors', '--output', 'json')
-    $listedRules = @($listedRulesResponse.value)
+    $listedRules = [Collections.Generic.List[object]]::new()
+    $seenPages = [Collections.Generic.HashSet[string]]::new()
+    $pageUrl = "$baseUrl" + "?api-version=$apiVersion"
+    while ($pageUrl) {
+        if ($seenPages.Count -ge 100 -or -not $seenPages.Add($pageUrl) -or
+            -not $pageUrl.StartsWith("$baseUrl" + '?', [StringComparison]::OrdinalIgnoreCase) -or
+            $pageUrl -match '[\s#\\]' -or $pageUrl -notmatch "(?:\?|&)api-version=$([regex]::Escape($apiVersion))(?:&|$)") {
+            throw 'Unsafe, repeated or excessive Sentinel rule continuation.'
+        }
+        $page = Invoke-AzJson -Arguments @('rest','--method','GET','--url',$pageUrl,'--only-show-errors','--output','json')
+        if ($page.value -isnot [array] -or ($null -ne $page.nextLink -and $page.nextLink -isnot [string])) {
+            throw 'Incomplete Sentinel rule inventory.'
+        }
+        foreach ($item in $page.value) {
+            if (-not $item.name -or -not $item.properties.displayName) { throw 'Malformed Sentinel rule inventory.' }
+            $listedRules.Add($item)
+        }
+        $pageUrl = $page.nextLink
+    }
     foreach ($rule in $rules) {
         $manifestRule = @($state.sentinelRules | Where-Object slug -eq $rule.slug)
         if ($manifestRule.Count -ne 1) {
