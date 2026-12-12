@@ -4,7 +4,13 @@
 param()
 
 $ErrorActionPreference = 'Stop'
-$Root = Split-Path -Parent $PSScriptRoot
+$sourceRoot = Split-Path -Parent $PSScriptRoot
+# Copy only test inputs. A real ownership receipt must never enter this harness.
+$fixture = [IO.Directory]::CreateTempSubdirectory('aks-mocked-')
+$Root = $fixture.FullName
+foreach ($part in @('scripts','bicep','workbook','detection','README.md')) {
+    Copy-Item -LiteralPath (Join-Path $sourceRoot $part) -Destination $Root -Recurse
+}
 $DeployScript = Join-Path $Root 'scripts/Deploy-Lab.ps1'
 $RuntimeTestScript = Join-Path $Root 'scripts/Test-RuntimeSecurity.ps1'
 $AnalyticsRules = Join-Path $Root 'detection/analytics-rules.kql'
@@ -69,6 +75,8 @@ function Reset-MockState {
     $global:AksMockForeignWorkbook = $false
     $global:AksMockLegacyGatedRuleId = $null
     $global:AksMockLegacyGatedRuleExists = $false
+    $global:AksMockInventoryReads = 0
+    $global:AksMockCleanupFault = ''
     $global:AksMockResourceGroupExists = $false
     $global:AksMockOwnerToken = $null
     $global:AksMockValuesFilePath = $null
@@ -145,6 +153,11 @@ function global:az {
         return ($global:AksMockResourceGroupExists | ConvertTo-Json -Compress)
     }
     if ($arguments[0] -eq 'group' -and $arguments[1] -eq 'show') {
+        if ($arguments -contains 'MC_test') {
+            $owner = "$global:AksMockResourceGroupId/providers/Microsoft.ContainerService/managedClusters/aks-runtime-lab"
+            if ($global:AksMockCleanupFault -eq 'node-owner') { $owner = 'other' }
+            return (@{ id="/subscriptions/$global:AksMockSubscriptionId/resourceGroups/MC_test"; managedBy=$owner } | ConvertTo-Json -Compress)
+        }
         if (-not $global:AksMockResourceGroupExists) {
             $global:LASTEXITCODE = 3
             return 'ERROR: (ResourceGroupNotFound) Mock group does not exist.'
@@ -152,7 +165,7 @@ function global:az {
         return (@{
             id = $global:AksMockResourceGroupId
             name = 'aks-runtime-lab-rg'
-            tags = @{ 'nlzt-owner' = $global:AksMockOwnerToken }
+            tags = @{ 'nlzt-owner' = $global:AksMockOwnerToken; project='aks-runtime-lab'; purpose='aks-runtime-security-demo' }
         } | ConvertTo-Json -Compress)
     }
     if ($arguments[0] -eq 'group' -and $arguments[1] -eq 'delete') {
@@ -161,6 +174,9 @@ function global:az {
             throw 'Group deletion relied on mutable CLI context instead of the verified subscription.'
         }
         if ($global:AksMockGroupDeleteShouldFail) { $global:LASTEXITCODE = 42; return 'simulated delete failure' }
+        if ($global:AksMockCleanupFault -eq 'pricing-drift') {
+            $global:AksMockPricingProperties = New-MockPricingProperties -Configured $true
+        }
         $global:AksMockResourceGroupExists = $false
         $global:AksMockInstalledChartVersion = $null
         return
@@ -253,7 +269,8 @@ function global:az {
     if ($arguments[0] -eq 'aks' -and $arguments[1] -eq 'show') {
         return (@{
             id = "$global:AksMockResourceGroupId/providers/Microsoft.ContainerService/managedClusters/aks-runtime-lab"
-            resourceUid = 'immutable-arm-id'
+            resourceUid = $(if ($global:AksMockCleanupFault -eq 'uid') { 'replaced' } else { 'immutable-arm-id' })
+            nodeResourceGroup = 'MC_test'
             currentKubernetesVersion = $global:AksMockCurrentVersion
             fqdn = 'owned.eastus.azmk8s.io'
             apiServerAccessProfile = @{ authorizedIpRanges = @('1.1.1.1/32') }
@@ -278,6 +295,27 @@ function global:az {
         return $global:AksMockWorkspaceCustomerId
     }
     if ($arguments[0] -eq 'resource' -and $arguments[1] -eq 'list') {
+        if ($arguments -contains 'MC_test') {
+            $tags = @{'aks-managed-cluster-name'='aks-runtime-lab';'aks-managed-cluster-rg'='aks-runtime-lab-rg'}
+            if ($global:AksMockCleanupFault -eq 'node-item') { $tags = @{} }
+            return ConvertTo-Json -InputObject @(@{
+                id="/subscriptions/$global:AksMockSubscriptionId/resourceGroups/MC_test/providers/Microsoft.Compute/virtualMachineScaleSets/pool";tags=$tags
+            }) -Depth 6 -Compress
+        }
+        if ($arguments -notcontains '--resource-type') {
+            $global:AksMockInventoryReads++
+            $tags = @{'nlzt-owner'=$global:AksMockOwnerToken}
+            $inventory = @(
+                @{ id="$global:AksMockResourceGroupId/providers/Microsoft.ContainerService/managedClusters/aks-runtime-lab"; tags=$tags },
+                @{ id=$global:AksMockWorkspaceResourceId; tags=$tags },
+                @{ id="$global:AksMockResourceGroupId/providers/Microsoft.OperationsManagement/solutions/ContainerInsights(aks-runtime-lab-law)"; tags=$tags }
+            )
+            if ($global:AksMockCleanupFault -eq 'incomplete') { return '{}' }
+            if ($global:AksMockCleanupFault -eq 'extra' -and $global:AksMockInventoryReads -eq 2) {
+                $inventory += @{id='unrelated';tags=$tags}
+            }
+            return ConvertTo-Json -InputObject $inventory -Depth 10 -Compress
+        }
         if ($global:AksMockForeignWorkbook) {
             return '[{"name":"foreign-workbook","tags":{"hidden-title":"Container Runtime Security Dashboard"}}]'
         }
@@ -411,6 +449,15 @@ try {
     Assert-Condition ($workbookSource -notmatch 'RequestURI !has') 'Workbook suppresses exec activity by namespace.'
     Assert-Condition ($analyticsSource -notmatch 'RequestURI !has "kube-system"') 'Interactive kube-system execution is still suppressed.'
     $null = $workbookSource | ConvertFrom-Json
+    # Ignore the deployment-only empty table used before ingestion starts.
+    $authored = [regex]::Matches($analyticsSource, '(?ms)^(SecurityAlert|AzureDiagnostics)\r?\n.*?(?=\r?\n\r?\n|\z)')
+    $embedded = [regex]::Matches($deploySource, "(?ms)query\s*=\s*@'\r?\n(.*?)\r?\n'@")
+    Assert-Condition ($authored.Count -eq 3 -and $embedded.Count -eq 3) 'Expected three standalone and deployed queries.'
+    for ($i=0; $i -lt 3; $i++) {
+        $query = $embedded[$i].Groups[1].Value -replace '(?m)^union isfuzzy=true .*?, \(SecurityAlert \| where ingestion_time\(\) > ago\(5m\)\)\r?$', ('SecurityAlert' + [Environment]::NewLine + '| where ingestion_time() > ago(5m)')
+        $left = $authored[$i].Value.Trim() -replace '\s+', ' '
+        Assert-Condition (($query.Trim() -replace '\s+', ' ') -ceq $left) "Rule $i differs from the authored KQL."
+    }
 
     Reset-MockState
     $global:AksMockDefaultVersion = '1.31'
@@ -561,7 +608,23 @@ try {
     $beforePreviewMutationCount = $global:AksMockMutationCalls.Count
     $cleanupPreview = & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -Destroy -WhatIf 6>&1 | Out-String
     Assert-Condition ($global:AksMockMutationCalls.Count -eq $beforePreviewMutationCount) 'Destroy WhatIf performed a mutation.'
-    Assert-Condition ($cleanupPreview -match 'Cleanup preview complete') 'Destroy WhatIf lacked preview-only output.'
+    Assert-Condition ($cleanupPreview -match 'Cleanup preview complete' -and $cleanupPreview -match 'MC_test' -and $cleanupPreview -match 'ContainerInsights') 'Destroy preview did not show both inventories.'
+    foreach ($fault in @('uid','incomplete','extra','node-owner','node-item')) {
+        $global:AksMockCleanupFault = $fault
+        $global:AksMockInventoryReads = 0
+        $blocked = $false
+        try { & $DeployScript -Destroy *> $null } catch { $blocked = $true }
+        Assert-Condition ($blocked -and $global:AksMockMutationCalls.Count -eq $beforePreviewMutationCount -and (Test-Path $StatePath)) "Unsafe cleanup for $fault"
+    }
+
+    Reset-MockState
+    $env:CONFIRM_SUBSCRIPTION_SCOPE = 'ENABLE-DEFENDER-FOR-CONTAINERS'
+    & $DeployScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') -SkipSentinel *> $null
+    $global:AksMockPricingProperties = New-MockPricingProperties -Configured $false
+    $global:AksMockCleanupFault = 'pricing-drift'
+    $blocked = $false
+    try { & $DeployScript -Destroy *> $null } catch { $blocked = $_.Exception.Message -match 'pricing changed during deletion' }
+    Assert-Condition ($blocked -and (Test-Path $StatePath)) 'Already-restored pricing was not rechecked after deletion.'
 
     Reset-MockState
     $env:CONFIRM_SUBSCRIPTION_SCOPE = 'ENABLE-DEFENDER-FOR-CONTAINERS'
@@ -728,6 +791,23 @@ try {
     Assert-Condition ($chartPreview -match 'Chart version: 0\.11\.8 \(requested with -DefenderHelmChartVersion\)') 'Preview did not name the requested chart version.'
     Assert-Condition ($global:AksMockMutationCalls.Count -eq 0 -and @($global:AksMockExternalCalls | Where-Object { $_ -like 'helm *' }).Count -eq 0) 'Preview mutated state or contacted the chart registry.'
 
+    # Replace only the selected confirmation expression in the temporary
+    # script. A declined prerequisite must end this deployment immediately.
+    foreach ($case in @(
+        @{ request='$PSCmdlet.ShouldProcess("Subscription", "Enable Defender for Containers")'; failure='Pricing update declined'; later='get-credentials|helm upgrade|rest --method PUT' },
+        @{ request='$PSCmdlet.ShouldProcess($rule.name, ''Create or update exact owned Sentinel analytics rule'')'; failure='Sentinel rule update declined'; later='rest --method PUT .*?/(alertRules|workbooks)/' }
+    )) {
+        Reset-MockState -PricingConfigured:($case.failure -match 'Sentinel')
+        $env:CONFIRM_SUBSCRIPTION_SCOPE = 'ENABLE-DEFENDER-FOR-CONTAINERS'
+        Assert-Condition ($deploySource.Contains($case.request)) 'Missing confirmation expression.'
+        $declinedScript = Join-Path $Root 'scripts/Declined.ps1'
+        Set-Content -LiteralPath $declinedScript -Value $deploySource.Replace($case.request, '$false')
+        $reason = $null
+        try { & $declinedScript -ApiServerAuthorizedIpRanges @('1.1.1.1/32') *> $null }
+        catch { $reason = $_.Exception.Message }
+        Assert-Condition ($reason -match $case.failure -and (Test-Path -LiteralPath $StatePath)) 'A declined action did not preserve an incomplete result.'
+        Assert-Condition (-not ($global:AksMockMutationCalls -match $case.later)) 'A declined action allowed subsequent changes.'
+    }
     Write-Host 'PASS: ownership, pricing rollback, readiness, chart-version selection, and Sentinel fail-closed tests passed.' -ForegroundColor Green
 }
 finally {
@@ -739,5 +819,9 @@ finally {
     foreach ($name in @('az', 'kubectl', 'helm', 'Start-Sleep')) { Remove-Item "Function:\global:$name" -ErrorAction SilentlyContinue }
     foreach ($name in @(Get-Variable -Scope Global -Name 'AksMock*' -ErrorAction SilentlyContinue).Name) {
         Remove-Variable -Scope Global -Name $name -ErrorAction SilentlyContinue
+    }
+    if ($fixture.Parent.FullName -eq ([IO.DirectoryInfo][IO.Path]::GetTempPath()).FullName.TrimEnd([IO.Path]::DirectorySeparatorChar) -and
+        $fixture.Name.StartsWith('aks-mocked-')) {
+        Remove-Item -LiteralPath $fixture.FullName -Recurse -Force
     }
 }
