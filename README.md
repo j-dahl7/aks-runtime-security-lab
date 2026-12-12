@@ -63,9 +63,13 @@ runs them:
 pwsh -NoProfile -File tests/Test-ReadmeCommandBlocks.ps1
 ```
 
-The separate `validate.yml` pull-request workflow compiles Bicep and runs these
-mocks and the README check without cloud credentials, deployment steps, or
-schedules.
+The [validation workflow](.github/workflows/validate.yml) runs on pull
+requests and pushes to `main`. It compiles Bicep, parses PowerShell and runs
+the mocks and README check without cloud credentials or deployments.
+It also verifies the Kusto.Language package checksum and runs
+`tests/Test-QuerySchema.ps1` against offline table schemas. That check
+validates all three scheduled queries and their mapped output columns.
+It cannot establish which tables are populated in a live workspace.
 
 ## Prerequisites
 
@@ -117,9 +121,10 @@ On an owned rerun, the same parameter moves the existing release:
 ./scripts/Deploy-Lab.ps1 -Location "eastus" -ProjectName "aks-runtime-lab" -DefenderHelmChartVersion 0.11.9
 ```
 
-Every run without `-SkipSentinel`, a rerun included, writes the lab's three
-Sentinel rules again from the script, replacing query edits. New rules start
-disabled. Each existing rule keeps its enabled state unless you explicitly
+The private infrastructure stage stops before rule deployment. A full
+deployment or rerun without `-SkipSentinel` writes the lab's three Sentinel
+rules from the script, replacing query edits. New rules start disabled by
+default. Each existing rule keeps its enabled state unless you explicitly
 enable all three with `-EnableSentinelRules`. A changed or unreadable state
 stops the update. Use `-SkipSentinel` to leave rules and the workbook alone.
 
@@ -351,11 +356,12 @@ before attributing an allow/deny result to a policy.
 |   `-- hunting-queries.kql              # 3 proactive hunting queries
 |-- scripts/
 |   |-- Cluster-Identity.ps1             # Shared ownership and cluster-identity checks
-|   |-- Deploy-Lab.ps1                   # One-command deployment
+|   |-- Deploy-Lab.ps1                   # Private setup, deployment and cleanup
 |   `-- Test-RuntimeSecurity.ps1         # 3 test scenarios
 |-- tests/
 |   |-- Test-AzJson.ps1                  # Offline Azure CLI output and error-handling checks
 |   |-- Test-DeployLabSafety.ps1         # Offline Azure/Kubernetes/Helm safety mocks
+|   |-- Test-QuerySchema.ps1             # Offline KQL and mapped column checks
 |   |-- Test-ReadmeCommandBlocks.ps1     # Offline check of README copy-paste blocks
 |   `-- Test-RuntimeSafety.ps1           # Offline ownership mocks for the test helper
 |-- workbook/
