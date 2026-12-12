@@ -20,6 +20,7 @@ $global:AksMockWorkspaceResourceId = "$global:AksMockResourceGroupId/providers/M
 $global:AksMockWorkspaceCustomerId = '11111111-1111-1111-1111-111111111111'
 $global:AksMockWorkspaceKey = 'TEST-ONLY-NOT-A-REAL-WORKSPACE-KEY'
 $OriginalSubscriptionConfirmation = $env:CONFIRM_SUBSCRIPTION_SCOPE
+$originalExitCode = $global:LASTEXITCODE
 # 1.1.1.1/32 is synthetic input for mocked Azure responses, never contacted.
 
 function Assert-Condition {
@@ -730,6 +731,8 @@ try {
     Write-Host 'PASS: ownership, pricing rollback, readiness, chart-version selection, and Sentinel fail-closed tests passed.' -ForegroundColor Green
 }
 finally {
+    # Restore the caller's native status after the Azure and Helm mocks.
+    $global:LASTEXITCODE = $originalExitCode
     Remove-Item -LiteralPath $StatePath -Force -ErrorAction SilentlyContinue
     if ($null -eq $OriginalSubscriptionConfirmation) { Remove-Item Env:\CONFIRM_SUBSCRIPTION_SCOPE -ErrorAction SilentlyContinue }
     else { $env:CONFIRM_SUBSCRIPTION_SCOPE = $OriginalSubscriptionConfirmation }

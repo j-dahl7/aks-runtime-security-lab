@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $statePath = Join-Path $root '.aks-runtime-lab-state-aks-runtime-lab.json'
 if (Test-Path -LiteralPath $statePath) { throw 'Use a fresh checkout without an ownership manifest for mocked tests.' }
+$originalExitCode = $global:LASTEXITCODE
 $sub = '00000000-0000-0000-0000-000000000000'
 $tenant = '11111111-1111-1111-1111-111111111111'
 $rg = "/subscriptions/$sub/resourceGroups/aks-runtime-lab-rg"
@@ -79,6 +80,8 @@ try {
     }
     Write-Host 'PASS: 8 foreign-target refusal fixtures, 3 failed/replaced/unready pod fixtures, and 3 owned scenario fixtures.'
 } finally {
+    # Do not leak the last simulated kubectl failure into the CI shell.
+    $global:LASTEXITCODE = $originalExitCode
     Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
     Remove-Item Function:\az,Function:\kubectl -ErrorAction SilentlyContinue
 }
