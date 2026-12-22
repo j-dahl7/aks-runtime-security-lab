@@ -221,6 +221,24 @@ function Invoke-AzJson {
     return $text | ConvertFrom-Json
 }
 
+function Invoke-AzPutJson {
+    param(
+        [Parameter(Mandatory)][string]$Url,
+        [Parameter(Mandatory)][string]$Body,
+        [Parameter(Mandatory)][string]$Action
+    )
+
+    # On Windows, az is a batch file: cmd.exe cuts a multi-line body at the first line break.
+    $bodyFile = [System.IO.Path]::GetTempFileName()
+    try {
+        [System.IO.File]::WriteAllText($bodyFile, $Body, [System.Text.UTF8Encoding]::new($false))
+        return Invoke-AzJson -Arguments @('rest', '--method', 'PUT', '--url', $Url, '--body', "@$bodyFile",
+            '--headers', 'Content-Type=application/json', '--only-show-errors', '--output', 'json')
+    }
+    catch { throw "$Action failed. $($_.Exception.Message)" }
+    finally { Remove-Item -LiteralPath $bodyFile -Force -ErrorAction SilentlyContinue }
+}
+
 function Get-LabResourceGroup {
     $exists = Invoke-AzJson -Arguments @('group', 'exists', '--name', $ResourceGroup, '--subscription', $subscriptionId, '--output', 'json')
     if ($exists -isnot [bool]) { throw 'Azure did not return a boolean resource-group existence result.' }
@@ -251,30 +269,38 @@ function Get-CheckedCleanupInventory {
     $required = @($cluster.id, $workspaceId,
         "$resourceGroupId/providers/Microsoft.OperationsManagement/solutions/ContainerInsights($WorkspaceName)")
     $workbookId = Get-StableGuid "$($state.ownerToken)|$workspaceId|workbook"
-    $allowed = $required + @("$resourceGroupId/providers/Microsoft.Insights/workbooks/$workbookId")
+    # Sentinel onboarding installs this solution itself, without tags. Accept only its exact ID.
+    $sentinelSolution = "$resourceGroupId/providers/Microsoft.OperationsManagement/solutions/SecurityInsights($WorkspaceName)"
+    $allowed = $required + @("$resourceGroupId/providers/Microsoft.Insights/workbooks/$workbookId", $sentinelSolution)
     $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $resources = Invoke-AzJson -RequireArray -Arguments @('resource', 'list', '--resource-group', $ResourceGroup,
         '--subscription', $subscriptionId, '--output', 'json')
     foreach ($item in $resources) {
-        if ($item.id -isnot [string] -or $item.id -notin $allowed -or
-            $item.tags.$OwnershipTagName -isnot [string] -or $item.tags.$OwnershipTagName -cne $state.ownerToken -or
-            -not $ids.Add($item.id)) {
-            throw 'Unexpected, duplicate or unowned resource in the group inventory. Manual review required.'
+        $ownerTagValid = $item.id -ieq $sentinelSolution -or
+            ($item.tags.$OwnershipTagName -is [string] -and $item.tags.$OwnershipTagName -ceq $state.ownerToken)
+        if ($item.id -isnot [string] -or $item.id -notin $allowed -or -not $ownerTagValid -or -not $ids.Add($item.id)) {
+            throw "Unexpected, duplicate or unowned resource in the group inventory: $($item.id). Manual review required."
         }
     }
     foreach ($id in $required) {
         if (-not $ids.Contains($id)) { throw 'Incomplete resource inventory. Manual review required.' }
     }
-    # AKS owns removal of this group. Refuse any resource that cannot be
-    # attributed to the recorded cluster, including untagged additions.
+    # AKS removes this whole group with the cluster, and managedBy (checked above) binds it to the
+    # recorded cluster. AKS labels only some of its resources with the cluster name: refuse a label
+    # that names another cluster, and list every resource without a label for review.
     $nodes = Invoke-AzJson -RequireArray -Arguments @('resource','list','--resource-group',
         $state.runtimeProof.nodeResourceGroup,'--subscription',$subscriptionId,'--output','json')
     if ($nodes.Count -eq 0) { throw 'Empty managed node group inventory. Manual review required.' }
     foreach ($item in $nodes) {
+        $clusterLabel = $item.tags.'aks-managed-cluster-name'
+        $groupLabel = $item.tags.'aks-managed-cluster-rg'
         if ($item.id -isnot [string] -or -not $item.id.StartsWith("$nodeGroupId/providers/", [StringComparison]::OrdinalIgnoreCase) -or
-            $item.tags.'aks-managed-cluster-name' -ine $ProjectName -or
-            $item.tags.'aks-managed-cluster-rg' -ine $ResourceGroup -or -not $ids.Add($item.id)) {
-            throw 'Unverified managed node group inventory. Manual review required.'
+            ($clusterLabel -and $clusterLabel -ine $ProjectName) -or
+            ($groupLabel -and $groupLabel -ine $ResourceGroup) -or -not $ids.Add($item.id)) {
+            throw "Unverified resource in the managed node group: $($item.id). Manual review required."
+        }
+        if (-not $clusterLabel -or -not $groupLabel) {
+            Write-Host "  Review before confirming (no AKS cluster label): $($item.id)" -ForegroundColor Yellow
         }
     }
     return ($ids | Sort-Object) -join "`n"
@@ -1689,8 +1715,7 @@ AzureDiagnostics
     }
 
     if (-not $existingConnector -and $PSCmdlet.ShouldProcess('Defender for Cloud data connector', 'Create exact compatible Sentinel data connector')) {
-        az rest --method PUT --url $connectorUrl --body $connectorBody --headers 'Content-Type=application/json' -o none 2>$null
-        Assert-LastExitCode -Action 'Defender for Cloud data-connector deployment'
+        $null = Invoke-AzPutJson -Url $connectorUrl -Body $connectorBody -Action 'Defender for Cloud data-connector deployment'
         Write-Host '  Defender for Cloud data connector: Created' -ForegroundColor Green
     }
     elseif ($existingConnector) {
@@ -1750,8 +1775,7 @@ AzureDiagnostics
                 ($latest.properties.enabled -ne $rule.previous.properties.enabled -or $latest.etag -cne $rule.previous.etag))) {
                 throw 'Sentinel rule changed during confirmation. Reconcile before retrying.'
             }
-            az rest --method PUT --url $rule.url --body $body --headers 'Content-Type=application/json' -o none 2>$null
-            Assert-LastExitCode -Action "Sentinel rule deployment for $($rule.name)"
+            $null = Invoke-AzPutJson -Url $rule.url -Body $body -Action "Sentinel rule deployment for $($rule.name)"
             $verified = Read-OwnedRule $rule
             if (-not $verified -or $verified.properties.enabled -ne $rule.enabled) {
                 throw 'Sentinel rule enabled state could not be verified. Reconcile before retrying.'
@@ -1777,8 +1801,7 @@ AzureDiagnostics
     } | ConvertTo-Json -Depth 10
 
     if ($PSCmdlet.ShouldProcess($workbookDisplayName, 'Create or update exact owned workbook')) {
-        az rest --method PUT --url $workbookUrl --body $workbookBody --headers 'Content-Type=application/json' -o none 2>$null
-        Assert-LastExitCode -Action 'Sentinel workbook deployment'
+        $null = Invoke-AzPutJson -Url $workbookUrl -Body $workbookBody -Action 'Sentinel workbook deployment'
         Write-Host "  Workbook: $workbookDisplayName" -ForegroundColor Green
     }
     else { throw 'Workbook update declined. Deployment incomplete.' }
@@ -1814,7 +1837,7 @@ Resources deployed:
   - AKS Cluster:    $clusterName (Kubernetes $resolvedVersion, 1 node, Standard_D4s_v3)
   - Defender:       Defender for Containers enabled (with AntiMalware extension)
   - Sensor:         $sensorSummary
-  - Workspace:      $WorkspaceName (Container Insights + Sentinel)
+  - Workspace:      $WorkspaceName (Sentinel and Kubernetes audit logs)
   - Sentinel:       $sentinelSummary
 
 IMPORTANT - Manual step required:

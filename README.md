@@ -16,8 +16,13 @@ Companion lab for the blog post: [AKS Runtime Security: Binary Drift, Anti-Malwa
 
 ## Validation Boundary
 
-Offline checks only, November 14, 2026: this revision changes the layout of
-this README's command blocks and adds a check for it. Each `-WhatIf` preview,
+Offline checks only, December 22, 2026: the deploy script now sends its JSON
+bodies through files, cleanup accepts the untagged resources that Azure adds,
+and the offline tests also run on Windows. No tenant, cluster, or cloud test
+was run.
+
+Offline checks only, November 14, 2026: that revision changed the layout of
+this README's command blocks and added a check for it. Each `-WhatIf` preview,
 real deployment, paid-plan confirmation, rule enablement, and cleanup step now
 has its own block, so one paste cannot run a later step before the reader has
 read the earlier output. No README command, script, template, query, or
@@ -89,7 +94,7 @@ It cannot establish which tables are populated in a live workspace.
 - [kubectl](https://kubernetes.io/docs/tasks/tools/) compatible with the
   exact Kubernetes version selected for this deployment
 - [Helm](https://helm.sh/docs/intro/install/) 4 recommended; supported Helm 3 releases remain compatible until their security-support end on February 10, 2027
-- [PowerShell 7.6 LTS or later](https://learn.microsoft.com/en-us/powershell/scripting/install/installing-powershell) (enforced before either entry point runs; required for the supported .NET APIs)
+- [PowerShell 7.6 LTS or later](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell) (enforced before either entry point runs; required for the supported .NET APIs)
 
 This lab can enable or change the paid Defender for Containers plan and its
 extensions at subscription scope. If the required state is not already active,
@@ -236,7 +241,7 @@ cluster identity and pauses before changing Defender pricing or kubeconfig.
 
 1. Keep the original private receipt in this checkout. Use a dedicated operator
    host connected to the cluster VNet. For an existing operator VNet, have the
-   network owner configure [peering and a private DNS zone link](https://learn.microsoft.com/en-us/azure/aks/private-cluster-connect#connect-using-virtual-network-peering).
+   network owner configure [peering and a private DNS zone link](https://learn.microsoft.com/en-us/azure/aks/private-cluster-connect#connect-using-virtual-network-vnet-peering).
    Confirm that the recorded private FQDN resolves privately on that host and
    is reachable over TCP 443. Keep unrelated resources outside both lab groups.
 2. Have the access owner verify the operator's [Cluster User permission](https://learn.microsoft.com/en-us/azure/aks/control-kubeconfig-access)
@@ -338,7 +343,7 @@ before attributing an allow/deny result to a policy.
 |---|---|---|
 | `aks-runtime-lab` | AKS Cluster | Single-node cluster (Standard_D4s_v3) |
 | Defender Sensor | Helm Chart | Release `defender-k8s`: chart `0.11.9` on a first deployment unless `-DefenderHelmChartVersion` selects another; reruns keep the installed chart. Anti-malware collector enabled (`mdc` namespace) |
-| `aks-runtime-lab-law` | Log Analytics | Container Insights + Microsoft Sentinel |
+| `aks-runtime-lab-law` | Log Analytics | Microsoft Sentinel and Kubernetes audit logs. The Container Insights add-on is enabled without a data collection rule, so its tables can stay empty |
 | Defender for Containers | Security Plan | Subscription-level enablement |
 | 3 Analytics Rules | Sentinel | Binary drift, malware, kubectl exec |
 | 1 Workbook | Sentinel | Container Runtime Security Dashboard |
@@ -488,13 +493,16 @@ Review and retire temporary operator grants, DNS links, peerings and kubeconfig
 entries with their owners. The script never removes those external dependencies.
 
 `-Destroy -WhatIf` shows the main and managed node group inventories.
-Cleanup requires the recorded cluster UID, managed group name, matching
-`managedBy` reference and resource tags. It checks the exact main group
-resource list and the AKS cluster and group labels on each managed resource.
-Unexpected or untagged resources, missing metadata or older receipts without
-node group proof require manual review. Verify child resources and dependencies
-independently before approving removal. The script repeats both inventories
-after confirmation and verifies both groups are absent before restoring captured
+Cleanup requires the recorded cluster UID, managed group name and matching
+`managedBy` reference. The main group may hold only the lab's tagged resources
+and the untagged `SecurityInsights(<workspace>)` solution that Azure adds when
+Sentinel is enabled. AKS labels only some of its own resources with the cluster
+name, so the script lists each managed resource without that label for you to
+review and stops on a label that names another cluster. Missing metadata or
+older receipts without node group proof require manual review. Verify child
+resources and dependencies independently before approving removal. The script
+repeats both inventories after confirmation and verifies both groups are absent
+before restoring captured
 pre-lab Defender pricing/extensions. A failed or incomplete group deletion keeps
 the current protection and retry manifest. Pricing restore is rechecked for
 concurrent changes and verified before the manifest is removed. A retry accepts
