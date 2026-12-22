@@ -274,7 +274,9 @@ function global:az {
             return 'simulated rule failure'
         }
         if ($restMethod -eq 'PUT' -and $url -match '/alertRules/') {
-            $payload = $arguments[[Array]::IndexOf($arguments,'--body') + 1] | ConvertFrom-Json
+            $bodyArgument = $arguments[[Array]::IndexOf($arguments,'--body') + 1]
+            if (-not $bodyArgument.StartsWith('@')) { throw 'Rule bodies must be passed as a file; cmd.exe cuts inline JSON on Windows.' }
+            $payload = Get-Content -LiteralPath $bodyArgument.Substring(1) -Raw | ConvertFrom-Json
             $payload | Add-Member NoteProperty name ([uri]$url).Segments[-1]
             $global:AksMockRules[$url] = $payload
         }
@@ -323,10 +325,15 @@ function global:az {
     if ($arguments[0] -eq 'resource' -and $arguments[1] -eq 'list') {
         if ($arguments -contains 'MC_test') {
             $tags = @{'aks-managed-cluster-name'='aks-runtime-lab';'aks-managed-cluster-rg'='aks-runtime-lab-rg'}
-            if ($global:AksMockCleanupFault -eq 'node-item') { $tags = @{} }
-            return ConvertTo-Json -InputObject @(@{
-                id="/subscriptions/$global:AksMockSubscriptionId/resourceGroups/MC_test/providers/Microsoft.Compute/virtualMachineScaleSets/pool";tags=$tags
-            }) -Depth 6 -Compress
+            if ($global:AksMockCleanupFault -eq 'node-item') { $tags = @{'aks-managed-cluster-name'='another-cluster';'aks-managed-cluster-rg'='another-rg'} }
+            # Tag shapes recorded from real AKS managed groups: only the load balancer, public IPs and
+            # network security group carry the cluster labels.
+            $node = "/subscriptions/$global:AksMockSubscriptionId/resourceGroups/MC_test/providers"
+            return ConvertTo-Json -InputObject @(
+                @{ id="$node/Microsoft.Network/loadBalancers/kubernetes"; tags=$tags }
+                @{ id="$node/Microsoft.Compute/virtualMachineScaleSets/pool"; tags=@{'aks-managed-poolName'='nodepool1'} }
+                @{ id="$node/Microsoft.ManagedIdentity/userAssignedIdentities/aks-runtime-lab-agentpool"; tags=$null }
+            ) -Depth 6 -Compress
         }
         if ($arguments -notcontains '--resource-type') {
             $global:AksMockInventoryReads++
@@ -335,6 +342,7 @@ function global:az {
                 @{ id="$global:AksMockResourceGroupId/providers/Microsoft.ContainerService/managedClusters/aks-runtime-lab"; tags=$tags },
                 @{ id=$global:AksMockWorkspaceResourceId; tags=$tags },
                 @{ id="$global:AksMockResourceGroupId/providers/Microsoft.OperationsManagement/solutions/ContainerInsights(aks-runtime-lab-law)"; tags=$tags }
+                @{ id="$global:AksMockResourceGroupId/providers/Microsoft.OperationsManagement/solutions/SecurityInsights(aks-runtime-lab-law)"; tags=$null }
             )
             if ($global:AksMockCleanupFault -eq 'incomplete') { return '{}' }
             if ($global:AksMockCleanupFault -eq 'extra' -and $global:AksMockInventoryReads -eq 2) {
@@ -648,7 +656,8 @@ try {
     $beforePreviewMutationCount = $global:AksMockMutationCalls.Count
     $cleanupPreview = & $DeployScript -Destroy -WhatIf 6>&1 | Out-String
     Assert-Condition ($global:AksMockMutationCalls.Count -eq $beforePreviewMutationCount) 'Destroy WhatIf performed a mutation.'
-    Assert-Condition ($cleanupPreview -match 'Cleanup preview complete' -and $cleanupPreview -match 'MC_test' -and $cleanupPreview -match 'ContainerInsights') 'Destroy preview did not show both inventories.'
+    Assert-Condition ($cleanupPreview -match 'Cleanup preview complete' -and $cleanupPreview -match 'MC_test' -and $cleanupPreview -match 'ContainerInsights' -and
+        $cleanupPreview -match 'SecurityInsights' -and $cleanupPreview -match 'no AKS cluster label\): .+agentpool') 'Destroy preview did not show both inventories.'
     foreach ($fault in @('uid','incomplete','extra','node-owner','node-item')) {
         $global:AksMockCleanupFault = $fault
         $global:AksMockInventoryReads = 0

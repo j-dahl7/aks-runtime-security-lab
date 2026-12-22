@@ -52,3 +52,20 @@ jobs:
           if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '154C176AC9C1C4AE9CF0BC53B74354C9D35798FF587F81FE6E0005028A0A1961') { throw 'Kusto package checksum mismatch' }
           Expand-Archive -LiteralPath $archive -DestinationPath $directory
           ./tests/Test-QuerySchema.ps1 -KustoAssembly (Join-Path $directory 'lib/net6.0/Kusto.Language.dll')
+
+  windows:
+    # Readers also run this lab on Windows, where az is a batch file.
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Check out source without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run offline ownership, runtime and CLI wrapper tests
+        shell: pwsh
+        run: |
+          ./tests/Test-DeployLabSafety.ps1
+          ./tests/Test-RuntimeSafety.ps1
+          ./tests/Test-AzJson.ps1

@@ -35,4 +35,14 @@ try {
 }
 catch { $caught = $_.Exception.Message }
 if ($caught -notmatch 'AuthorizationFailed' -or $caught -match 'tracking|secret') { throw 'Failure classification lost the code or disclosed the response body.' }
-Write-Host 'PASS: native JSON stdout, stderr separation, argument boundaries, and exact error classification.'
+# On Windows, az is a batch file: cmd.exe cuts a multi-line argument at its first line break.
+# JSON bodies must go through a file and Invoke-AzJson, never through a direct az call.
+$inlineBodies = @($ast.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'az' -and
+        @($node.CommandElements | Where-Object { $_.Extent.Text -eq '--body' }).Count -gt 0
+}, $true))
+if ($inlineBodies.Count) {
+    throw "Direct az calls pass an inline body at line $(@($inlineBodies.Extent.StartLineNumber) -join ', ')."
+}
+Write-Host 'PASS: native JSON stdout, stderr separation, argument boundaries, body files, and exact error classification.'
