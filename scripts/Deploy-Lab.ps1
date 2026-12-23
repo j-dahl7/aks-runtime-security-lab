@@ -49,7 +49,9 @@
     Without this switch, new rules start disabled and existing rules retain their enabled state.
 
 .PARAMETER Destroy
-    Tear down the lab (delete resource group).
+    Tear down the lab (delete resource group). The script lists what it found and
+    asks before it deletes. For an unattended run, read the -WhatIf preview first
+    and add -Confirm:$false.
 
 .PARAMETER WhatIf
     Preview all changes without deploying.
@@ -953,6 +955,11 @@ if ($Destroy) {
         Write-Host "Verified lab and AKS-managed resources:`n$checkedInventory"
     }
     if ($existingResourceGroup -and -not $WhatIfPreference) {
+        # ShouldProcess asks only when the caller passes -Confirm, so ask here.
+        if (-not $PSBoundParameters.ContainsKey('Confirm') -and
+            -not $PSCmdlet.ShouldContinue("Delete $resourceGroupId and the AKS-managed resources listed above?", 'Delete this lab')) {
+            throw 'Deletion declined. No cleanup changes were made.'
+        }
         if (-not $PSCmdlet.ShouldProcess($resourceGroupId, 'Delete exact manifest-owned resource group')) {
             throw 'Deletion declined. No cleanup changes were made.'
         }

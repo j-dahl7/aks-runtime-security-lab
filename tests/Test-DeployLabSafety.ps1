@@ -1,7 +1,10 @@
 #Requires -Version 7.6
 
 [CmdletBinding()]
-param()
+param(
+    # Used by this harness only: the one case that must run without a terminal.
+    [switch]$QuestionOnly
+)
 
 $ErrorActionPreference = 'Stop'
 $sourceRoot = Split-Path -Parent $PSScriptRoot
@@ -462,6 +465,17 @@ function global:helm {
 function global:Start-Sleep { param() }
 
 try {
+    if ($QuestionOnly) {
+        Reset-MockState -PricingConfigured $true
+        & $DeployScript -SkipSentinel *> $null
+        $beforeQuestion = $global:AksMockMutationCalls.Count
+        $question = $null
+        try { & $DeployScript -Destroy *> $null } catch { $question = $_ }
+        Assert-Condition ($question.Exception.Message -match 'NonInteractive') "Cleanup did not stop at its question: $question"
+        Assert-Condition ($global:AksMockMutationCalls.Count -eq $beforeQuestion -and $global:AksMockResourceGroupExists -and (Test-Path -LiteralPath $StatePath)) 'Cleanup changed something before its question was answered.'
+        Write-Host 'PASS: cleanup asks before it deletes.'
+        return
+    }
     $enableHelp = Get-Help $DeployScript -Parameter EnableSentinelRules | Out-String
     Assert-Condition ($enableHelp -match 'Without this switch' -and $enableHelp -match 'disabled') 'Get-Help does not explain default-disabled Sentinel rules.'
     $deploySource = Get-Content -LiteralPath $DeployScript -Raw
@@ -514,7 +528,7 @@ try {
     $appliedState = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
     Assert-Condition (@($appliedState.pricingApplied.extensions | Where-Object name -eq 'ProviderDefault').Count -eq 1) 'PUT response defaults were not recorded as applied state.'
     Assert-Condition ($global:AksMockLastPricingBody -notmatch '\[null|enablementTime|operationStatus|freeTrialRemainingTime') 'Pricing PUT included null or response-only fields.'
-    & $DeployScript -Destroy *> $null
+    & $DeployScript -Destroy -Confirm:$false *> $null
     Assert-Condition ($global:AksMockPricingProperties.pricingTier -eq 'Free' -and -not (Test-Path -LiteralPath $StatePath)) 'Documented response metadata/defaults blocked cleanup.'
 
     Reset-MockState
@@ -548,7 +562,7 @@ try {
     $legacyState | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath $StatePath
     $beforeLegacy = $global:AksMockMutationCalls.Count
     $blocked = $false
-    try { & $DeployScript -Destroy *> $null } catch { $blocked = $_.Exception.Message -match 'pricing receipt' }
+    try { & $DeployScript -Destroy -Confirm:$false *> $null } catch { $blocked = $_.Exception.Message -match 'pricing receipt' }
     Assert-Condition ($blocked -and $global:AksMockMutationCalls.Count -eq $beforeLegacy) 'Legacy state permitted automatic cleanup.'
 
     foreach ($unknownLevel in @('top', 'extension')) {
@@ -649,7 +663,7 @@ try {
         $interrupted.pricingPhase = $phase
         $interrupted | ConvertTo-Json -Depth 40 | Set-Content $StatePath
         $blocked = $false
-        try { & $DeployScript -Destroy *> $null } catch { $blocked = $_.Exception.Message -match 'pricing receipt' }
+        try { & $DeployScript -Destroy -Confirm:$false *> $null } catch { $blocked = $_.Exception.Message -match 'pricing receipt' }
         Assert-Condition ($blocked -and -not ($global:AksMockMutationCalls -match 'pricings/Containers|group delete')) 'An interrupted run adopted another operators pricing.'
     }
     $rerunIdentity | ConvertTo-Json -Depth 40 | Set-Content $StatePath
@@ -662,7 +676,7 @@ try {
         $global:AksMockCleanupFault = $fault
         $global:AksMockInventoryReads = 0
         $blocked = $false
-        try { & $DeployScript -Destroy *> $null } catch { $blocked = $true }
+        try { & $DeployScript -Destroy -Confirm:$false *> $null } catch { $blocked = $true }
         Assert-Condition ($blocked -and $global:AksMockMutationCalls.Count -eq $beforePreviewMutationCount -and (Test-Path $StatePath)) "Unsafe cleanup for $fault"
     }
 
@@ -672,7 +686,7 @@ try {
     $global:AksMockPricingProperties = New-MockPricingProperties -Configured $false
     $global:AksMockCleanupFault = 'pricing-drift'
     $blocked = $false
-    try { & $DeployScript -Destroy *> $null } catch { $blocked = $_.Exception.Message -match 'pricing changed during deletion' }
+    try { & $DeployScript -Destroy -Confirm:$false *> $null } catch { $blocked = $_.Exception.Message -match 'pricing changed during deletion' }
     Assert-Condition ($blocked -and (Test-Path $StatePath)) 'Already-restored pricing was not rechecked after deletion.'
 
     Reset-MockState
@@ -680,7 +694,7 @@ try {
     & $DeployScript -SkipSentinel *> $null
     $global:AksMockGroupDeleteShouldFail = $true
     $cleanupFailure = $null
-    try { & $DeployScript -Destroy *> $null } catch { $cleanupFailure = $_ }
+    try { & $DeployScript -Destroy -Confirm:$false *> $null } catch { $cleanupFailure = $_ }
     Assert-Condition ($null -ne $cleanupFailure) 'Failed group deletion was not surfaced.'
     Assert-Condition $global:AksMockResourceGroupExists 'Failed deletion unexpectedly removed the group.'
     Assert-Condition ($global:AksMockPricingProperties.pricingTier -eq 'Standard') 'Failed deletion downgraded the still-running cluster shared protection.'
@@ -688,17 +702,17 @@ try {
     $global:AksMockGroupDeleteShouldFail = $false
     $global:AksMockPricingPutShouldFail = $true
     $cleanupFailure = $null
-    try { & $DeployScript -Destroy *> $null } catch { $cleanupFailure = $_ }
+    try { & $DeployScript -Destroy -Confirm:$false *> $null } catch { $cleanupFailure = $_ }
     Assert-Condition ($null -ne $cleanupFailure -and -not $global:AksMockResourceGroupExists) 'Pricing restore failure did not occur after deletion.'
     Assert-Condition (Test-Path -LiteralPath $StatePath) 'Pricing restore failure discarded retry provenance.'
     $global:AksMockGroupExistsShouldFail = $true
     $beforeFailedLookup = $global:AksMockMutationCalls.Count
     $lookupFailure = $null
-    try { & $DeployScript -Destroy *> $null } catch { $lookupFailure = $_ }
+    try { & $DeployScript -Destroy -Confirm:$false *> $null } catch { $lookupFailure = $_ }
     Assert-Condition ($null -ne $lookupFailure -and $global:AksMockMutationCalls.Count -eq $beforeFailedLookup) 'Lookup failure was treated as absence and allowed pricing mutation.'
     $global:AksMockGroupExistsShouldFail = $false
     $global:AksMockPricingPutShouldFail = $false
-    & $DeployScript -Destroy *> $null
+    & $DeployScript -Destroy -Confirm:$false *> $null
     Assert-Condition ($global:AksMockPricingProperties.pricingTier -eq 'Free' -and -not (Test-Path -LiteralPath $StatePath)) 'Retry failed to restore shared pricing and finish cleanup.'
 
     Reset-MockState -PricingConfigured $true
@@ -897,7 +911,11 @@ try {
         Assert-Condition ($reason -match $case.failure -and (Test-Path -LiteralPath $StatePath)) 'A declined action did not preserve an incomplete result.'
         Assert-Condition (-not ($global:AksMockMutationCalls -match $case.later)) 'A declined action allowed subsequent changes.'
     }
-    Write-Host 'PASS: ownership, pricing rollback, readiness, chart-version selection, and Sentinel fail-closed tests passed.' -ForegroundColor Green
+    # Without -Confirm:$false cleanup must stop at its question. A child process
+    # without a terminal cannot answer it, so nothing may be deleted there.
+    $asked = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $PSCommandPath -QuestionOnly 2>&1 | Out-String
+    Assert-Condition ($asked -match 'PASS: cleanup asks before it deletes') "Cleanup does not ask before it deletes: $asked"
+    Write-Host 'PASS: ownership, cleanup question, pricing rollback, readiness, chart-version selection, and Sentinel fail-closed tests passed.' -ForegroundColor Green
 }
 finally {
     # Restore the caller's native status after the Azure and Helm mocks.
