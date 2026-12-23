@@ -17,9 +17,9 @@ Companion lab for the blog post: [AKS Runtime Security: Binary Drift, Anti-Malwa
 ## Validation Boundary
 
 Offline checks only, December 22, 2026: the deploy script now sends its JSON
-bodies through files, cleanup accepts the untagged resources that Azure adds,
-and the offline tests also run on Windows. No tenant, cluster, or cloud test
-was run.
+bodies through files, cleanup accepts the untagged resources that Azure adds
+and asks before it deletes, and the offline tests also run on Windows. No
+tenant, cluster, or cloud test was run.
 
 Offline checks only, November 14, 2026: that revision changed the layout of
 this README's command blocks and added a check for it. Each `-WhatIf` preview,
@@ -484,6 +484,9 @@ Read the preview output, then run the cleanup:
 ```powershell
 ./scripts/Deploy-Lab.ps1 -ProjectName "aks-runtime-lab" -Destroy
 ```
+
+The script lists both inventories again and asks before it deletes. For an
+unattended run, read the preview first and add `-Confirm:$false`.
 
 Deployment creates an owner-only `.aks-runtime-lab-state-<project>.json`
 manifest before the first cloud write. A pre-existing resource group is never
