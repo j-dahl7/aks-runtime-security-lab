@@ -50,8 +50,8 @@
 
 .PARAMETER Destroy
     Tear down the lab (delete resource group). The script lists what it found and
-    asks before it deletes. For an unattended run, read the -WhatIf preview first
-    and add -Confirm:$false.
+    asks before it deletes. Enter alone means No. For an unattended run, read the
+    -WhatIf preview first and add -Confirm:$false.
 
 .PARAMETER WhatIf
     Preview all changes without deploying.
@@ -955,9 +955,14 @@ if ($Destroy) {
         Write-Host "Verified lab and AKS-managed resources:`n$checkedInventory"
     }
     if ($existingResourceGroup -and -not $WhatIfPreference) {
-        # ShouldProcess asks only when the caller passes -Confirm, so ask here.
-        if (-not $PSBoundParameters.ContainsKey('Confirm') -and
-            -not $PSCmdlet.ShouldContinue("Delete $resourceGroupId and the AKS-managed resources listed above?", 'Delete this lab')) {
+        # ShouldProcess asks only when the caller passes -Confirm, and Enter alone
+        # means Yes there. So ask here first, unless the caller passed
+        # -Confirm:$false. The $true makes No the default answer.
+        $yesToAll = $false
+        $noToAll = $false
+        if (-not ($PSBoundParameters.ContainsKey('Confirm') -and -not $PSBoundParameters['Confirm']) -and
+            -not $PSCmdlet.ShouldContinue("Delete $resourceGroupId and the AKS-managed resources listed above?", 'Delete this lab',
+                $true, [ref]$yesToAll, [ref]$noToAll)) {
             throw 'Deletion declined. No cleanup changes were made.'
         }
         if (-not $PSCmdlet.ShouldProcess($resourceGroupId, 'Delete exact manifest-owned resource group')) {
