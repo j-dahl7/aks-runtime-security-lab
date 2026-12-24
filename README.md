@@ -16,6 +16,13 @@ Companion lab for the blog post: [AKS Runtime Security: Binary Drift, Anti-Malwa
 
 ## Validation Boundary
 
+Offline checks only, December 24, 2026: the cleanup question now takes Enter
+alone as No. A real cleanup skips the question only with `-Confirm:$false`;
+before, `-Confirm` skipped it too. The mocked harness answers the question
+with an empty line, a closed input and a yes. It was checked on Windows with
+PowerShell parsing, the README check and the three mocked suites below. No
+tenant, cluster, or cloud test was run.
+
 Offline checks only, December 22, 2026: the deploy script now sends its JSON
 bodies through files, cleanup accepts the untagged resources that Azure adds
 and asks before it deletes, and the offline tests also run on Windows. No
@@ -485,8 +492,10 @@ Read the preview output, then run the cleanup:
 ./scripts/Deploy-Lab.ps1 -ProjectName "aks-runtime-lab" -Destroy
 ```
 
-The script lists both inventories again and asks before it deletes. For an
-unattended run, read the preview first and add `-Confirm:$false`.
+The script lists both inventories again and asks before it deletes. Enter alone
+means No. For an unattended run, read the preview first and add
+`-Confirm:$false`. With `-Confirm`, PowerShell asks its own questions after
+this one, and there Enter alone means Yes.
 
 Deployment creates an owner-only `.aks-runtime-lab-state-<project>.json`
 manifest before the first cloud write. A pre-existing resource group is never

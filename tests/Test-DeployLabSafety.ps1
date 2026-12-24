@@ -2,8 +2,10 @@
 
 [CmdletBinding()]
 param(
-    # Used by this harness only: the one case that must run without a terminal.
-    [switch]$QuestionOnly
+    # Used by this harness only. Each case runs the cleanup once in a child
+    # process, because the question reads that process's standard input.
+    [ValidateSet('NoTerminal', 'EmptyAnswer', 'ClosedInput', 'Yes', 'ConfirmEmptyAnswer', 'ConfirmYes')]
+    [string]$QuestionCase
 )
 
 $ErrorActionPreference = 'Stop'
@@ -465,15 +467,26 @@ function global:helm {
 function global:Start-Sleep { param() }
 
 try {
-    if ($QuestionOnly) {
+    if ($QuestionCase) {
         Reset-MockState -PricingConfigured $true
         & $DeployScript -SkipSentinel *> $null
         $beforeQuestion = $global:AksMockMutationCalls.Count
+        $cleanup = @{ Destroy = $true }
+        if ($QuestionCase -like 'Confirm*') { $cleanup.Confirm = $true }
         $question = $null
-        try { & $DeployScript -Destroy *> $null } catch { $question = $_ }
-        Assert-Condition ($question.Exception.Message -match 'NonInteractive') "Cleanup did not stop at its question: $question"
-        Assert-Condition ($global:AksMockMutationCalls.Count -eq $beforeQuestion -and $global:AksMockResourceGroupExists -and (Test-Path -LiteralPath $StatePath)) 'Cleanup changed something before its question was answered.'
-        Write-Host 'PASS: cleanup asks before it deletes.'
+        try { & $DeployScript @cleanup *> $null } catch { $question = $_ }
+        $changes = @($global:AksMockMutationCalls | Select-Object -Skip $beforeQuestion)
+        if ($QuestionCase -like '*Yes') {
+            Assert-Condition ($null -eq $question -and $changes.Count -eq 1 -and $changes[0] -like 'az group delete *' -and
+                -not $global:AksMockResourceGroupExists -and -not (Test-Path -LiteralPath $StatePath)) "A clear yes did not finish the cleanup: $question"
+        }
+        else {
+            Assert-Condition ($changes.Count -eq 0 -and $global:AksMockResourceGroupExists -and (Test-Path -LiteralPath $StatePath)) "Cleanup changed something without a yes to its question: $changes"
+            # A closed input ends in an error of the PowerShell host, so any error counts there.
+            $reason = if ($QuestionCase -eq 'NoTerminal') { 'NonInteractive' } elseif ($QuestionCase -eq 'ClosedInput') { '.' } else { 'Deletion declined' }
+            Assert-Condition ($null -ne $question -and $question.Exception.Message -match $reason) "Cleanup did not stop at its question: $question"
+        }
+        Write-Host "PASS: cleanup question, case $QuestionCase."
         return
     }
     $enableHelp = Get-Help $DeployScript -Parameter EnableSentinelRules | Out-String
@@ -911,10 +924,24 @@ try {
         Assert-Condition ($reason -match $case.failure -and (Test-Path -LiteralPath $StatePath)) 'A declined action did not preserve an incomplete result.'
         Assert-Condition (-not ($global:AksMockMutationCalls -match $case.later)) 'A declined action allowed subsequent changes.'
     }
-    # Without -Confirm:$false cleanup must stop at its question. A child process
-    # without a terminal cannot answer it, so nothing may be deleted there.
-    $asked = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $PSCommandPath -QuestionOnly 2>&1 | Out-String
-    Assert-Condition ($asked -match 'PASS: cleanup asks before it deletes') "Cleanup does not ask before it deletes: $asked"
+    # Without -Confirm:$false cleanup must stop at its question, and only a yes
+    # may delete. Each child process gets its answers as lines on standard input:
+    # none at all is a closed input, and one empty line is Enter alone. With
+    # -Confirm PowerShell asks its own questions after the lab's. Six lines of y
+    # are more than it asks here.
+    foreach ($case in @(
+        @{ name = 'NoTerminal'; answers = @() },
+        @{ name = 'EmptyAnswer'; answers = @('') },
+        @{ name = 'ClosedInput'; answers = @() },
+        @{ name = 'Yes'; answers = @('y') },
+        @{ name = 'ConfirmEmptyAnswer'; answers = @('') },
+        @{ name = 'ConfirmYes'; answers = @('y') * 6 }
+    )) {
+        $hostArguments = @('-NoProfile')
+        if ($case.name -eq 'NoTerminal') { $hostArguments += '-NonInteractive' }
+        $asked = $case.answers | & (Get-Process -Id $PID).Path @hostArguments -File $PSCommandPath -QuestionCase $case.name 2>&1 | Out-String
+        Assert-Condition ($asked -match "PASS: cleanup question, case $($case.name)\.") "Cleanup question, case $($case.name): $asked"
+    }
     Write-Host 'PASS: ownership, cleanup question, pricing rollback, readiness, chart-version selection, and Sentinel fail-closed tests passed.' -ForegroundColor Green
 }
 finally {
